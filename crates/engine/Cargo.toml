@@ -40,6 +40,7 @@ filmcraft-interchange = { workspace = true }
 filmcraft-captions = { workspace = true }
 craft-asr = { workspace = true }
 filmcraft-tts = { workspace = true }
+filmcraft-ai-edit = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -56,6 +57,8 @@ image = { version = "0.25", default-features = false, features = ["png", "gif"] 
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 dirs = "7"
+# AI Auto Edit: calls to AI providers over HTTPS and the Apple Intelligence helper.
+filmcraft-ai-edit = { workspace = true, features = ["native"] }
 
 [dev-dependencies]
 filmcraft-testkit = { workspace = true }

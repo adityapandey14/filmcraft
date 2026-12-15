@@ -1,0 +1,238 @@
+//! Sequence ▸ AI Auto Edit: the AI Auto Edit… dialog (styles and their mix, planner, title and
+//! instructions, music and stickers) and the AI Providers… dialog (API keys, models, server
+//! addresses, music and sticker folders). Both only gather values: the engine commands
+//! `ai.autoEdit`, `ai.setProvider` and `ai.setLibrary` do the work, so the CLI and agents can do
+//! everything the dialogs do.
+//!
+//! Automation keys: `aiAutoEdit.*` and `aiProviders.*`, with `.ok` and `.cancel`.
+
+use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
+use craft::ui::runtime::env::Label;
+use craft::ui::value_drag::SliderScale;
+use serde_json::{Value, json};
+
+use super::command_forms::{self, Accepted, FormOwner};
+use crate::FilmcraftApp;
+
+/// Style slots in the dialog.
+const SLOTS: usize = 3;
+
+struct AutoEditOwner;
+
+impl FormOwner for AutoEditOwner {
+    fn accept(&mut self, app: &mut FilmcraftApp, ctx: &egui::Context, result: &ParamResult) -> Accepted {
+        let f = &result.fields;
+        let mut mix = Vec::new();
+        for k in 1..=SLOTS {
+            let style = f.text(&format!("style{k}")).unwrap_or("none");
+            let weight = f.number(&format!("weight{k}")).unwrap_or(0.0);
+            if style != "none" && weight > 0.0 {
+                mix.push(format!("{style}:{weight:.0}"));
+            }
+        }
+        if mix.is_empty() {
+            mix.push("auto".into());
+        }
+        let text = |k: &str| f.text(k).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+        let mut p = json!({
+            "style": mix.join(","),
+            "provider": f.text("provider").unwrap_or("builtin"),
+            "music": f.bool("music").unwrap_or(true),
+            "stickers": f.bool("stickers").unwrap_or(true),
+            "variation": f.number("variation").unwrap_or(0.0).max(0.0) as u64,
+        });
+        if let Some(m) = text("model") {
+            p["model"] = json!(m);
+        }
+        if let Some(t) = text("title") {
+            p["title"] = json!(t);
+        }
+        if let Some(n) = text("notes") {
+            p["notes"] = json!(n);
+        }
+        if let Some(a) = f.text("aspect").filter(|a| *a != "style") {
+            p["aspect"] = json!(a);
+        }
+        match app.session.execute("ai.autoEdit", p) {
+            Ok(_) => {
+                result.remember(ctx);
+                app.ui.status = tl!("AI Auto Edit started: the new sequence opens when it is ready (Jobs shows the progress)").to_string();
+                Accepted::Close
+            }
+            Err(e) => Accepted::Refused(e.to_string()),
+        }
+    }
+}
+
+fn style_options(styles: &[(String, String)], with_none: bool) -> Vec<(String, Label)> {
+    let mut out: Vec<(String, Label)> = Vec::new();
+    if with_none {
+        out.push(("none".into(), tl!("None").into()));
+    }
+    out.push(("auto".into(), tl!("Auto (from what the footage shows and says)").into()));
+    for (id, name) in styles {
+        out.push((id.clone(), name.clone().into()));
+    }
+    out
+}
+
+/// Open AI Auto Edit….
+pub fn open_auto_edit(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String> {
+    let info = app.session.execute("ai.providers", json!({})).map_err(|e| e.to_string())?;
+    let styles: Vec<(String, String)> = app.session.execute("ai.styles", json!({})).map_err(|e| e.to_string())?["styles"]
+        .as_array()
+        .map(|a| a.iter().map(|s| (s["id"].as_str().unwrap_or_default().to_string(), s["name"].as_str().unwrap_or_default().to_string())).collect())
+        .unwrap_or_default();
+    let default = info["default"].as_str().unwrap_or("builtin").to_string();
+    let providers: Vec<(String, String)> = info["providers"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|p| {
+                    let id = p["id"].as_str().unwrap_or_default().to_string();
+                    let mut name = p["name"].as_str().unwrap_or_default().to_string();
+                    if p["needsKey"].as_bool() == Some(true) && p["keySet"].as_bool() != Some(true) {
+                        name = format!("{name} ({})", tl!("add an API key in AI Providers…"));
+                    }
+                    (id, name)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let form = HostedParamDialog::new(ctx, "aiAutoEdit", DialogFields::new(), move |_| {
+        let mut rows = vec![Param::section(tl!("Style"))];
+        for k in 1..=SLOTS {
+            let (default_style, default_weight) = if k == 1 { ("auto", 100.0) } else { ("none", 50.0) };
+            rows.push(
+                Param::new(format!("style{k}"), tlf!("Style {n}", n = k), ParamKind::choice(style_options(&styles, k > 1), Some(default_style.into())))
+                    .searchable(),
+            );
+            rows.push(
+                Param::new(format!("weight{k}"), tl!("Share"), ParamKind::range(0.0, 100.0, default_weight, SliderScale::Linear))
+                    .step(5.0)
+                    .short_slider()
+                    .tooltip(tl!("How much of this style goes into the mix")),
+            );
+        }
+        rows.push(Param::new(
+            "aspect",
+            tl!("Frame"),
+            ParamKind::choice(
+                vec![
+                    ("style".into(), tl!("As the style says").into()),
+                    ("9:16".into(), tl!("9:16 vertical (Reels, Shorts, TikTok)").into()),
+                    ("16:9".into(), tl!("16:9 wide").into()),
+                    ("1:1".into(), tl!("1:1 square").into()),
+                    ("4:5".into(), tl!("4:5 portrait").into()),
+                    ("source".into(), tl!("Same as the footage").into()),
+                ],
+                Some("style".into()),
+            ),
+        ));
+        rows.push(Param::section(tl!("Planner")));
+        let options = providers.iter().map(|(id, name)| (id.clone(), name.clone().into())).collect();
+        rows.push(Param::new("provider", tl!("AI Model"), ParamKind::choice(options, Some(default.clone()))));
+        rows.push(Param::new("model", tl!("Model Name"), ParamKind::text("")).tooltip(tl!("Leave empty for the provider's default model")));
+        rows.push(Param::new("title", tl!("Opening Title"), ParamKind::text("")).not_remembered());
+        rows.push(
+            Param::new("notes", tl!("Instructions"), ParamKind::text(""))
+                .not_remembered()
+                .tooltip(tl!("Anything the AI should know: what matters, what to leave out, the mood")),
+        );
+        rows.push(Param::new("variation", tl!("Variation"), ParamKind::int(Some(0), Some(999), 0)).tooltip(tl!("Change it for another version of the edit")));
+        rows.push(Param::section(tl!("Extras")));
+        rows.push(
+            Param::new("music", tl!("Background music where it fits"), ParamKind::bool(true))
+                .tooltip(tl!("Music from your music folder, or music FilmCraft makes itself (free to use); quieter under speech")),
+        );
+        rows.push(
+            Param::new("stickers", tl!("Meme stickers where they fit"), ParamKind::bool(true))
+                .tooltip(tl!("FilmCraft's own text stickers or images from your sticker folder, on funny lines and action peaks")),
+        );
+        ParamDialog::new("aiAutoEdit", tl!("AI Auto Edit"), rows).accent_ok(true)
+    });
+    command_forms::open(app, ctx, form, Box::new(AutoEditOwner))
+}
+
+struct ProvidersOwner;
+
+impl FormOwner for ProvidersOwner {
+    fn accept(&mut self, app: &mut FilmcraftApp, ctx: &egui::Context, result: &ParamResult) -> Accepted {
+        let f = &result.fields;
+        let provider = f.text("provider").unwrap_or("builtin").to_string();
+        let mut p = json!({"provider": provider, "makeDefault": f.bool("makeDefault").unwrap_or(true)});
+        // an empty field keeps what is saved; "default" goes back to the provider's own
+        for (field, key) in [("apiKey", "apiKey"), ("model", "model"), ("baseUrl", "baseUrl")] {
+            if let Some(v) = f.text(field).map(str::trim).filter(|v| !v.is_empty()) {
+                p[key] = json!(if v.eq_ignore_ascii_case("default") || v == "-" { "" } else { v });
+            }
+        }
+        if let Err(e) = app.session.execute("ai.setProvider", p) {
+            return Accepted::Refused(e.to_string());
+        }
+        let mut lib = json!({});
+        for key in ["musicFolder", "stickerFolder"] {
+            if let Some(v) = f.text(key) {
+                lib[key] = json!(v.trim());
+            }
+        }
+        if let Err(e) = app.session.execute("ai.setLibrary", lib) {
+            return Accepted::Refused(e.to_string());
+        }
+        result.remember(ctx);
+        app.ui.status = tl!("AI settings saved").to_string();
+        Accepted::Close
+    }
+}
+
+/// Open AI Providers….
+pub fn open_providers(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String> {
+    let info = app.session.execute("ai.providers", json!({"check": cfg!(target_os = "macos")})).map_err(|e| e.to_string())?;
+    let default = info["default"].as_str().unwrap_or("builtin").to_string();
+    let list: Vec<Value> = info["providers"].as_array().cloned().unwrap_or_default();
+    let mut status = Vec::new();
+    for p in &list {
+        let name = p["name"].as_str().unwrap_or_default();
+        let line = if p["id"] == "apple" {
+            match (p["available"].as_bool(), p["ready"].as_bool()) {
+                (Some(false), _) => format!("{name}: {}", tl!("Mac only")),
+                (_, Some(true)) => format!("{name}: {}", tl!("ready")),
+                _ => format!("{name}: {}", p["reason"].as_str().unwrap_or("helper not installed (see tools/apple-ai-helper)")),
+            }
+        } else if p["needsKey"].as_bool() == Some(true) {
+            match p["keyFrom"].as_str() {
+                Some(from) => format!("{name}: {} ({from}), {}", tl!("key set"), p["model"].as_str().unwrap_or_default()),
+                None => format!("{name}: {}", tl!("no key")),
+            }
+        } else {
+            continue;
+        };
+        status.push(line);
+    }
+    let music = info["musicFolder"].as_str().unwrap_or_default().to_string();
+    let stickers = info["stickerFolder"].as_str().unwrap_or_default().to_string();
+    let options: Vec<(String, String)> =
+        list.iter().map(|p| (p["id"].as_str().unwrap_or_default().to_string(), p["name"].as_str().unwrap_or_default().to_string())).collect();
+    let form = HostedParamDialog::new(ctx, "aiProviders", DialogFields::new(), move |_| {
+        let rows = vec![
+            Param::new("provider", tl!("Provider"), ParamKind::choice(options.iter().map(|(id, n)| (id.clone(), n.clone().into())).collect(), Some(default.clone()))),
+            Param::new("apiKey", tl!("API Key"), ParamKind::text(""))
+                .not_remembered()
+                .tooltip(tl!("Saved in FilmCraft's data folder, readable only by you; leave empty to keep the saved key, or type default to forget it. Environment variables such as GEMINI_API_KEY, ANTHROPIC_API_KEY and OPENAI_API_KEY work too")),
+            Param::new("model", tl!("Model Name"), ParamKind::text("")).not_remembered().tooltip(tl!("Leave empty to keep it; type default for the provider's default model")),
+            Param::new("baseUrl", tl!("Server Address"), ParamKind::text(""))
+                .not_remembered()
+                .tooltip(tl!("For Ollama on another computer or an OpenAI-compatible server (LM Studio, OpenRouter, Groq…)")),
+            Param::new("makeDefault", tl!("Use this provider by default"), ParamKind::bool(true)),
+            Param::section(tl!("Your own music and stickers")),
+            Param::new("musicFolder", tl!("Music Folder"), ParamKind::text(music.clone()))
+                .not_remembered()
+                .tooltip(tl!("Music you have the right to use; folder and file names with a mood (upbeat, chill, epic…) help the AI choose")),
+            Param::new("stickerFolder", tl!("Sticker Folder"), ParamKind::text(stickers.clone())).not_remembered().tooltip(tl!("PNG, GIF or WebP stickers you have the right to use")),
+            Param::section(tl!("Status")),
+            Param::read_only_text("status", "", status.join("\n")).full_width(),
+        ];
+        ParamDialog::new("aiProviders", tl!("AI Providers"), rows).accent_ok(true)
+    });
+    command_forms::open(app, ctx, form, Box::new(ProvidersOwner))
+}

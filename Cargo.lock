@@ -4023,6 +4023,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "filmcraft-ai-edit"
+version = "0.21.1"
+dependencies = [
+ "rustls",
+ "rustls-rustcrypto",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "ureq",
+]
+
+[[package]]
 name = "filmcraft-audio-dsp"
 version = "0.21.1"
 dependencies = [
@@ -4173,6 +4185,7 @@ dependencies = [
  "craft-xml",
  "craft-zip",
  "dirs",
+ "filmcraft-ai-edit",
  "filmcraft-audio-dsp",
  "filmcraft-captions",
  "filmcraft-codecs",

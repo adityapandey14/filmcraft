@@ -127,6 +127,7 @@ is traced or derived from Adobe artwork.
 | Built-in graphics templates (Lower Third – Slab / Rule, Ticker – Crawl, Title – Centered / Boxed, End Credits – Roll, Callout – Pointer / Tag) and their placeholder text | `crates/project/src/gtemplate.rs` (`builtin_templates`): original designs defined in code with the bundled Inter font; thumbnails are rendered at runtime, no template, image or font files |
 | Color Grading "Look" presets (Teal & Orange, Warm Film, …) | `crates/render/src/effects.rs` (`apply_look`): procedural colour transforms, not LUT files |
 | Color Grading Presets (Effects panel: Cinematic, Film Emulation, Monochrome, Technical) and their preview picture | `crates/render/src/lumetri_presets.rs`: Color Grading parameter values chosen by contributors, descriptive names, and a procedural preview picture (dusk sky, ridges, lake, grey ramp, colour chips) |
+| AI Auto Edit background music (upbeat, chill, epic, romantic, energetic, funny, tense, emotional) and text stickers (LOL, WOW!, OMG, WAIT FOR IT..., EPIC, …) | `crates/ai-edit/src/music.rs` (`write_wav`): procedural chords, bass, drums and melody composed at runtime, no samples or recordings; `crates/ai-edit/src/plan.rs` (`STICKERS`): words and colours drawn as FilmCraft graphics, no image files |
 
 ## Optional build input: craft-fonts
 

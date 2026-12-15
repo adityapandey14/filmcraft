@@ -1274,6 +1274,14 @@ fn route_command(
             filmcraft_engine::find_command(id).map_or(Ok(()), |c| (c.enabled)(&app.session))?;
             return crate::panels::color_dialogs::open_interpret(app, ctx, &params);
         }
+        // AI Auto Edit… and AI Providers… from the menu open their dialogs; with params the engine
+        // commands run directly.
+        "ai.autoEdit" if menu && params.as_object().is_none_or(|m| m.is_empty()) => {
+            return crate::panels::ai_edit::open_auto_edit(app, ctx);
+        }
+        "ai.setProvider" if menu && params.as_object().is_none_or(|m| m.is_empty()) => {
+            return crate::panels::ai_edit::open_providers(app, ctx);
+        }
         // Remix Properties… from the menu opens the dialog; with params it applies directly.
         "clip.remix.properties" if menu && params.as_object().is_none_or(|m| m.is_empty()) => {
             filmcraft_engine::find_command(id).map_or(Ok(()), |c| (c.enabled)(&app.session))?;

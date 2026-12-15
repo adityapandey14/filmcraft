@@ -2,6 +2,7 @@
 //! `crate::drag::DragPayload`.
 
 pub(crate) mod about;
+pub mod ai_edit;
 mod attributes_dialog;
 pub mod audio_fx_editor;
 pub mod caption_export;
