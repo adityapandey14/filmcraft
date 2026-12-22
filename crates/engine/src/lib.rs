@@ -709,6 +709,8 @@ pub struct Session {
     pub ai_jobs: Vec<ai_edit::PendingAi>,
     /// What the last AI Auto Edit did (`ai.lastResult`).
     pub ai_last: Option<Value>,
+    /// What the last AI Auto Edit's upload kit is made from (`ai.uploadKit`).
+    pub ai_kit: Option<ai_edit::KitSource>,
     /// Warp Stabilizer analyses still running (the effect's Stabilize button).
     pub stabilizer_jobs: Vec<stabilizer::PendingStabilizer>,
     /// Reads of files the pool opens anew, and what each path awaits until one lands
@@ -898,6 +900,7 @@ impl Session {
             scene_jobs: Vec::new(),
             ai_jobs: Vec::new(),
             ai_last: None,
+            ai_kit: None,
             stabilizer_jobs: Vec::new(),
             pending_reads: Default::default(),
             transcribe_jobs: Vec::new(),

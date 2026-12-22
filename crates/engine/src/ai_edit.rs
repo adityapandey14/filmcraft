@@ -14,6 +14,12 @@
 //! ([`filmcraft_ai_edit::music`]), so it is free to use; stickers are FilmCraft's own text stickers
 //! or the user's own images (`stickerFolder`).
 //!
+//! With a video type (`videoType`: a Short, a vlog, a tutorial, a full podcast episode…; see
+//! `ai.videoTypes`) the edit follows that format's recipe, chapter markers go on the sequence, and an
+//! upload kit is saved: title options, a description with chapters, tags, thumbnail frames, a
+//! caption file and an upload guide ([`filmcraft_ai_edit::upload_kit`]). `ai.uploadKit` writes the
+//! kit again for the last AI edit.
+//!
 //! API keys are kept in `<data dir>/ai-providers.json` (readable by the user only) or read from the
 //! environment (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`…); no command returns them.
 
@@ -26,6 +32,8 @@ use filmcraft_ai_edit::plan::EditPlan;
 use filmcraft_ai_edit::planner::{PlanOutcome, PlanRequest, Transports, make_plan};
 use filmcraft_ai_edit::providers::{self, HttpRequest, Image, ProviderConfig, ProviderInfo, ProviderKind};
 use filmcraft_ai_edit::styles::{self, Aspect, StyleParams, StyleWeight};
+use filmcraft_ai_edit::upload_kit::{self, Chapter, KitInput, Metadata};
+use filmcraft_ai_edit::video_types::{self, VideoType};
 use filmcraft_media::MediaKind;
 use filmcraft_project::{ClipId, ItemId, ItemKind, TrackKind};
 use filmcraft_render::scene::{SceneDetector, SceneOptions};
@@ -63,7 +71,7 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
             CMD,
             "AI Auto Edit…",
             &["Sequence", "AI Auto Edit"],
-            r#"{"style":"reels|shorts|podcast|podcast_clip|vlog|travel|riding|wedding|cinematic|music_video|sports|documentary|auto|mix like \"reels:60,travel:40\""="auto","provider":"builtin|apple|ollama|gemini|claude|openai|openai-compatible"?,"model":str?,"notes":str? (your own instructions),"title":str? (opening title),"aspect":"9:16|16:9|1:1|4:5|source"?,"items":[itemId]? (default: the selected project items, else the media of the selected clips, else every video in the project),"music":bool=true,"stickers":bool=true,"captions":bool? (default: the style's),"transcribe":bool=true (transcribe clips without a transcript first, when speech-to-text is available),"variation":n=0,"wait":bool=false}"#,
+            r#"{"style":"reels|shorts|podcast|podcast_clip|vlog|travel|riding|wedding|cinematic|music_video|sports|documentary|auto|mix like \"reels:60,travel:40\""="auto","provider":"builtin|apple|ollama|gemini|claude|openai|openai-compatible"?,"model":str?,"notes":str? (your own instructions),"title":str? (opening title),"aspect":"9:16|16:9|1:1|4:5|source"?,"items":[itemId]? (default: the selected project items, else the media of the selected clips, else every video in the project),"music":bool=true,"stickers":bool=true,"captions":bool? (default: the style's),"transcribe":bool=true (transcribe clips without a transcript first, when speech-to-text is available),"variation":n=0,"videoType":"short|vlog|travel_vlog|tutorial|review|unboxing|reaction|podcast|podcast_clips|gaming|listicle|challenge|documentary|music_video|live_highlights|with_me|behind_the_scenes|event_film|ride_vlog"? (the kind of video to post; sets the style, frame and length unless given),"uploadKit":bool? (default: true with a videoType; titles, description, tags, chapters, thumbnails, captions),"kitFolder":path?,"thumbnails":n=3,"wait":bool=false}"#,
             auto_edit,
             true,
         ),
@@ -101,6 +109,15 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
             true,
         ),
         spec("ai.lastResult", "Last AI Auto Edit", &[], "{}", last_result, false),
+        spec("ai.videoTypes", "AI Video Types", &[], "{}", list_video_types, false),
+        spec(
+            "ai.uploadKit",
+            "Save Upload Kit",
+            &["Sequence", "AI Auto Edit"],
+            r#"{"folder":path? (default: Upload Kits beside the project, else in FilmCraft's data folder),"videoType":str? (redo the drafts for another type),"title":str?,"thumbnails":n=3,"redraft":bool=false (rewrite title, description and tags with the built-in templates)}"#,
+            upload_kit_cmd,
+            false,
+        ),
     ]
 }
 
@@ -435,6 +452,12 @@ pub struct AutoRequest {
     pub music_folder: Option<String>,
     pub sticker_folder: Option<String>,
     pub notes_out: Vec<String>,
+    /// The kind of video to post, when the user picked one.
+    pub video_type: Option<VideoType>,
+    /// Draft the upload kit (titles, description, tags, chapters) and save it when the edit is built.
+    pub upload_kit: bool,
+    pub kit_folder: Option<String>,
+    pub thumbnails: usize,
 }
 
 /// What the job found and planned.
@@ -448,6 +471,8 @@ pub struct Planned {
     pub library_music: Vec<PathBuf>,
     pub library_stickers: Vec<PathBuf>,
     pub warnings: Vec<String>,
+    /// Chapters and upload drafts, when the request asked for the upload kit.
+    pub kit: Option<(Vec<Chapter>, Metadata)>,
 }
 
 fn auto_edit(s: &mut Session, p: &Value) -> Result<Value> {
@@ -471,7 +496,16 @@ fn auto_edit(s: &mut Session, p: &Value) -> Result<Value> {
     if provider.kind == ProviderKind::OpenAiCompatible && config.base_url.as_deref().or(provider.default_base_url).is_none() {
         return Err(bad(CMD, "an OpenAI-compatible server needs its address (`baseUrl` in ai.setProvider)"));
     }
-    let style = str_p(p, "style").unwrap_or("auto").trim().to_string();
+    let video_type = match str_p(p, "videoType").map(str::trim).filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("none")) {
+        Some(v) => Some(video_types::find(v).ok_or_else(|| bad(CMD, format!("unknown video type `{v}` (see ai.videoTypes)")))?),
+        None => None,
+    };
+    let style = str_p(p, "style")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| video_type.as_ref().map(|t| t.style.to_string()))
+        .unwrap_or_else(|| "auto".into());
     // check the mix now, so a typo fails at once
     let mix = styles::parse_mix(&style).map_err(|e| bad(CMD, e))?;
     if let Some(w) = mix.iter().find(|w| w.style != "auto" && styles::find(&w.style).is_none()) {
@@ -479,7 +513,7 @@ fn auto_edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let aspect = match str_p(p, "aspect") {
         Some(a) => Some(Aspect::parse(a).ok_or_else(|| bad(CMD, format!("unknown aspect `{a}` (9:16, 16:9, 1:1, 4:5 or source)")))?),
-        None => None,
+        None => video_type.as_ref().map(|t| t.aspect),
     };
     let items = target_items(s, p)?;
     if items.is_empty() {
@@ -490,16 +524,27 @@ fn auto_edit(s: &mut Session, p: &Value) -> Result<Value> {
         style,
         provider,
         config,
-        notes: str_p(p, "notes").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string),
+        notes: {
+            let own = str_p(p, "notes").map(str::trim).filter(|n| !n.is_empty());
+            match (video_type.as_ref().map(|t| t.guidance), own) {
+                (Some(g), Some(n)) => Some(format!("{g}\n{n}")),
+                (Some(g), None) => Some(g.to_string()),
+                (None, n) => n.map(str::to_string),
+            }
+        },
         title: str_p(p, "title").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string),
         aspect,
         music: bool_p(p, "music").unwrap_or(true),
         stickers: bool_p(p, "stickers").unwrap_or(true),
-        captions: bool_p(p, "captions"),
+        captions: bool_p(p, "captions").or(video_type.as_ref().map(|t| t.captions)),
         variation: u64_p(p, "variation").unwrap_or(0),
         music_folder: set.music_folder.clone(),
         sticker_folder: set.sticker_folder.clone(),
         notes_out: Vec::new(),
+        upload_kit: bool_p(p, "uploadKit").unwrap_or(video_type.is_some()),
+        video_type,
+        kit_folder: str_p(p, "kitFolder").map(str::trim).filter(|f| !f.is_empty()).map(str::to_string),
+        thumbnails: u64_p(p, "thumbnails").unwrap_or(3).min(10) as usize,
     };
     let wait = bool_p(p, "wait").unwrap_or(false) || cfg!(target_arch = "wasm32");
 
@@ -756,6 +801,9 @@ fn run_job(req: &AutoRequest, work: Vec<(Work, f64)>, rate: f64, prog: &filmcraf
         }
     }
     let mut style = styles::mix(&weights).ok_or("no known style in the mix")?;
+    if let Some(vt) = &req.video_type {
+        style.target_seconds = vt.target_seconds;
+    }
     if let Some(a) = req.aspect {
         style.aspect = a;
     }
@@ -830,9 +878,28 @@ fn run_job(req: &AutoRequest, work: Vec<(Work, f64)>, rate: f64, prog: &filmcraf
             }
         }
     }
+    // the upload drafts: chapters from the plan, titles, description and tags from the provider
+    let kit = req.upload_kit.then(|| {
+        *lock(&prog.status) = format!("Writing the title, description and chapters with {}…", req.provider.name);
+        let vt = req.video_type.as_ref();
+        let chapters = upload_kit::chapters(&outcome.plan, &ctx, vt);
+        let input = KitInput {
+            video_type: vt,
+            ctx: &ctx,
+            plan: &outcome.plan,
+            user_title: req.title.as_deref(),
+            library_music: uses_library_music(&outcome.plan, library_music.len()),
+            generated_music: !music_files.is_empty(),
+            fps: ctx.clips.iter().map(|c| c.fps).find(|f| *f > 0.0).unwrap_or(30.0),
+        };
+        let mut http = |r: &HttpRequest| send_http(r);
+        let mut apple = |sys: &str, user: &str| apple_generate(sys, user);
+        let meta = upload_kit::make_metadata(&input, &chapters, &req.provider, &req.config, &mut Transports { http: &mut http, apple: &mut apple });
+        (chapters, meta)
+    });
     done += 5;
     prog.done.store(done, Ordering::Relaxed);
-    Ok(Planned { ctx, style, style_name, outcome, music_files, library_music, library_stickers, warnings })
+    Ok(Planned { ctx, style, style_name, outcome, music_files, library_music, library_stickers, warnings, kit })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1173,6 +1240,19 @@ pub fn poll(s: &mut Session) {
                 if let Some(f) = v["fallback"].as_str() {
                     s.toast(format!("The AI model couldn't plan this edit, so the built-in plan was used: {f}"));
                 }
+                let mut v = v;
+                if let Some(src) = kit_source(s, &pj.request, &planned, &v) {
+                    match write_kit(s, &src) {
+                        Ok(kit) => {
+                            if let Some(folder) = kit["folder"].as_str() {
+                                s.toast(format!("Upload kit saved in {folder}"));
+                            }
+                            v["uploadKit"] = kit;
+                        }
+                        Err(e) => v["uploadKit"] = json!({"error": e.to_string()}),
+                    }
+                    s.ai_kit = Some(src);
+                }
                 s.ai_last = Some(v);
             }
             Err(e) => {
@@ -1287,6 +1367,7 @@ fn apply_plan(s: &mut Session, req: &AutoRequest, planned: &Planned) -> Result<V
     add_titles(s, &mut b);
     let music = add_music(s, &mut b);
     let stickers = add_stickers(s, &mut b);
+    let chapters = add_chapter_markers(s, &mut b);
     s.state.selection.clear();
     s.state.active_sequence = Some(seq);
     s.set_playhead(Tick::ZERO);
@@ -1317,6 +1398,8 @@ fn apply_plan(s: &mut Session, req: &AutoRequest, planned: &Planned) -> Result<V
         "captions": captions,
         "music": music,
         "stickers": stickers,
+        "chapters": chapters,
+        "videoType": req.video_type.as_ref().map(|t| t.id),
         "plannerNotes": plan.notes,
         "repairs": repairs,
         "warnings": b.warnings,
@@ -1684,6 +1767,241 @@ fn place_image_sticker(s: &mut Session, b: &mut Build, path: &std::path::Path, a
     }
     let _ = s.execute("effects.setParam", json!({"clip": c.0, "effect": "motion", "param": "position", "value": [pos.0, pos.1]}));
     Some(c.0)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Video types and the upload kit
+
+fn list_video_types(_: &mut Session, _: &Value) -> Result<Value> {
+    let types: Vec<Value> = video_types::video_types()
+        .iter()
+        .map(|t| {
+            json!({
+                "id": t.id,
+                "name": t.name,
+                "description": t.description,
+                "style": t.style,
+                "aspect": t.aspect.label(),
+                "targetSeconds": t.target_seconds,
+                "hookSeconds": t.hook_seconds,
+                "chapters": t.chapters,
+                "endScreen": t.end_screen,
+                "captions": t.captions,
+                "thumbnail": t.thumbnail,
+            })
+        })
+        .collect();
+    Ok(json!({"videoTypes": types}))
+}
+
+/// A music cue plays a track from the user's own folder.
+fn uses_library_music(plan: &EditPlan, library: usize) -> bool {
+    plan.music.iter().any(|c| c.track.as_deref().and_then(|t| t.trim_start_matches('m').parse::<usize>().ok()).is_some_and(|n| n >= 1 && n <= library))
+}
+
+/// A marker at each chapter start, named as the chapter, so the chapters show on the timeline.
+fn add_chapter_markers(s: &mut Session, b: &mut Build) -> usize {
+    let Some((chapters, _)) = &b.planned.kit else { return 0 };
+    let mut n = 0;
+    for c in chapters {
+        match s.execute("markers.add", json!({"time": ticks(c.start), "name": c.title, "comment": "Chapter", "color": "blue"})) {
+            Ok(_) => n += 1,
+            Err(e) => {
+                b.warnings.push(format!("chapter marker not added: {e}"));
+                break;
+            }
+        }
+    }
+    n
+}
+
+/// What an upload kit is made from; kept after an AI edit so `ai.uploadKit` can write it again.
+#[derive(Clone, Debug)]
+pub struct KitSource {
+    pub sequence: ItemId,
+    pub ctx: VideoContext,
+    pub plan: EditPlan,
+    pub video_type: Option<String>,
+    pub title: Option<String>,
+    pub library_music: bool,
+    pub generated_music: bool,
+    pub fps: f64,
+    pub frame: (u32, u32),
+    pub chapters: Vec<Chapter>,
+    pub metadata: Metadata,
+    pub folder: Option<String>,
+    pub thumbnails: usize,
+}
+
+/// A [`KitSource`] as the kit's input.
+fn kit_input<'a>(src: &'a KitSource, vt: Option<&'a VideoType>) -> KitInput<'a> {
+    KitInput {
+        video_type: vt,
+        ctx: &src.ctx,
+        plan: &src.plan,
+        user_title: src.title.as_deref(),
+        library_music: src.library_music,
+        generated_music: src.generated_music,
+        fps: src.fps,
+    }
+}
+
+fn kit_source(s: &Session, req: &AutoRequest, planned: &Planned, built: &Value) -> Option<KitSource> {
+    let (chapters, metadata) = planned.kit.clone()?;
+    let sequence = ItemId(built["sequence"].as_u64()?);
+    let frame = (built["width"].as_u64().unwrap_or(1920) as u32, built["height"].as_u64().unwrap_or(1080) as u32);
+    let fps = s.project.sequence(sequence).map(|q| q.settings.frame_rate).map(|r| r.num as f64 / r.den.max(1) as f64).unwrap_or(30.0);
+    Some(KitSource {
+        sequence,
+        ctx: planned.ctx.clone(),
+        plan: planned.outcome.plan.clone(),
+        video_type: req.video_type.as_ref().map(|t| t.id.to_string()),
+        title: req.title.clone(),
+        library_music: uses_library_music(&planned.outcome.plan, planned.library_music.len()),
+        generated_music: !planned.music_files.is_empty(),
+        fps,
+        frame,
+        chapters,
+        metadata,
+        folder: req.kit_folder.clone(),
+        thumbnails: req.thumbnails,
+    })
+}
+
+fn upload_kit_cmd(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "ai.uploadKit";
+    let mut src =
+        s.ai_kit.clone().ok_or_else(|| EngineError::Other("make an AI Auto Edit first (Sequence ▸ AI Auto Edit…): the upload kit is made from it".into()))?;
+    if let Some(f) = str_p(p, "folder").map(str::trim).filter(|f| !f.is_empty()) {
+        src.folder = Some(f.to_string());
+    }
+    if let Some(n) = u64_p(p, "thumbnails") {
+        src.thumbnails = n.min(10) as usize;
+    }
+    let mut redraft = bool_p(p, "redraft").unwrap_or(false);
+    if let Some(t) = str_p(p, "title").map(str::trim).filter(|t| !t.is_empty()) {
+        src.title = Some(t.to_string());
+        redraft = true;
+    }
+    if let Some(t) = str_p(p, "videoType").map(str::trim).filter(|t| !t.is_empty()) {
+        let vt = video_types::find(t).ok_or_else(|| bad(cmd, format!("unknown video type `{t}` (see ai.videoTypes)")))?;
+        src.video_type = Some(vt.id.to_string());
+        redraft = true;
+    }
+    if redraft {
+        let vt = src.video_type.as_deref().and_then(video_types::find);
+        let input = kit_input(&src, vt.as_ref());
+        let chapters = upload_kit::chapters(input.plan, input.ctx, vt.as_ref());
+        let metadata = upload_kit::builtin_metadata(&input, &chapters);
+        src.chapters = chapters;
+        src.metadata = metadata;
+    }
+    let v = write_kit(s, &src)?;
+    s.ai_kit = Some(src);
+    Ok(v)
+}
+
+/// A folder or file name without characters file systems refuse.
+fn safe_name(name: &str) -> String {
+    let n: String = name.chars().map(|c| if c.is_alphanumeric() || " -_.()".contains(c) { c } else { '_' }).collect();
+    let n = n.trim().trim_matches('.').to_string();
+    if n.is_empty() { "AI Edit".into() } else { n.chars().take(80).collect() }
+}
+
+#[cfg(not(test))]
+fn kits_dir() -> Option<PathBuf> {
+    crate::autosave::default_data_dir().map(|d| d.join("Upload Kits"))
+}
+
+/// Tests write kits to a scratch folder, never to the user's data directory.
+#[cfg(test)]
+fn kits_dir() -> Option<PathBuf> {
+    Some(std::env::temp_dir().join(format!("filmcraft-upload-kits-test-{}", std::process::id())))
+}
+
+/// Where the kit goes: the asked folder, else `Upload Kits/<sequence>` beside a saved project, else
+/// in FilmCraft's data folder.
+fn kit_folder(s: &Session, src: &KitSource) -> Option<PathBuf> {
+    if let Some(f) = &src.folder {
+        return Some(PathBuf::from(crate::export_tools::expand_home(f)));
+    }
+    let name = safe_name(&s.project.item(src.sequence).map(|i| i.name.clone()).unwrap_or_else(|| "AI Edit".into()));
+    let beside = if cfg!(test) { None } else { s.path.as_deref().and_then(|p| std::path::Path::new(p).parent()).map(|d| d.join("Upload Kits")) };
+    beside.or_else(kits_dir).map(|d| d.join(name))
+}
+
+/// Make the kit and save its files: titles, description, tags, chapters, thumbnail frames, the
+/// caption file and the upload guide.
+fn write_kit(s: &mut Session, src: &KitSource) -> Result<Value> {
+    let vt = src.video_type.as_deref().and_then(video_types::find);
+    let input = kit_input(src, vt.as_ref());
+    let kit = upload_kit::build_kit(&input, src.metadata.clone(), src.chapters.clone(), src.frame, src.thumbnails);
+    let mut out = serde_json::to_value(&kit).map_err(|e| EngineError::Other(e.to_string()))?;
+    if cfg!(target_arch = "wasm32") {
+        out["note"] = json!("the browser version doesn't save files: the kit is in this result");
+        return Ok(out);
+    }
+    let folder = kit_folder(s, src).ok_or_else(|| EngineError::Other("no folder for the upload kit: pass `folder`".into()))?;
+    std::fs::create_dir_all(&folder).map_err(|e| EngineError::Other(format!("can't create {}: {e}", folder.display())))?;
+    let mut files: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let save = |s: &mut Session, name: &str, body: &[u8], files: &mut Vec<String>| -> Result<()> {
+        let path = folder.join(name).to_string_lossy().into_owned();
+        s.services.write_file(&path, body).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+        files.push(name.to_string());
+        Ok(())
+    };
+    let m = &kit.metadata;
+    save(s, "titles.txt", format!("{}\n", m.titles.join("\n")).as_bytes(), &mut files)?;
+    save(s, "description.txt", format!("{}\n", m.description).as_bytes(), &mut files)?;
+    save(s, "tags.txt", format!("{}\n", m.tags.join(", ")).as_bytes(), &mut files)?;
+    if !kit.chapters.is_empty() {
+        save(s, "chapters.txt", format!("{}\n", upload_kit::chapter_lines(&kit.chapters, kit.seconds)).as_bytes(), &mut files)?;
+    }
+
+    // thumbnails and captions come from the sequence as it is now
+    let mut thumbs = Vec::new();
+    let mut captions_file = None;
+    if s.project.sequence(src.sequence).is_some() {
+        let provider = s.media.full_res_provider(s.project.clone(), s.services.clone());
+        let end = s.project.sequence(src.sequence).map(|q| q.export_end(Tick::ZERO)).unwrap_or(Tick::ZERO);
+        for (k, t) in kit.thumbnails.iter().enumerate() {
+            let at = Tick(ticks(t.seconds).min(end.0.saturating_sub(1)).max(0));
+            let opts = filmcraft_render::RenderOptions { scale: 1.0, captions: false, ..Default::default() };
+            let img = filmcraft_render::render_sequence(&s.project, src.sequence, at, opts, &provider);
+            match filmcraft_export::still::encode(&img, filmcraft_export::still::StillFormat::Jpeg, 8) {
+                Ok(bytes) => {
+                    let name = format!("thumbnail-{}.jpg", k + 1);
+                    save(s, &name, &bytes, &mut files)?;
+                    thumbs.push(name);
+                }
+                Err(e) => warnings.push(format!("thumbnail {} not saved: {e}", k + 1)),
+            }
+        }
+        let has_captions = s.project.sequence(src.sequence).is_some_and(|q| q.caption_tracks.iter().any(|t| !t.captions.is_empty()));
+        if has_captions {
+            let path = folder.join("captions.srt").to_string_lossy().into_owned();
+            let active = s.state.active_sequence;
+            s.state.active_sequence = Some(src.sequence);
+            match s.execute("captions.export", json!({"path": path, "format": "srt"})) {
+                Ok(_) => {
+                    files.push("captions.srt".into());
+                    captions_file = Some("captions.srt");
+                }
+                Err(e) => warnings.push(format!("captions not saved: {e}")),
+            }
+            s.state.active_sequence = active;
+        }
+    } else {
+        warnings.push("the AI edit's sequence was deleted, so no thumbnails or captions were saved".into());
+    }
+    save(s, "upload-guide.md", kit.guide(captions_file, &thumbs).as_bytes(), &mut files)?;
+    let json_body = serde_json::to_vec_pretty(&kit).map_err(|e| EngineError::Other(e.to_string()))?;
+    save(s, "kit.json", &json_body, &mut files)?;
+    out["folder"] = json!(folder.to_string_lossy());
+    out["files"] = json!(files);
+    out["warnings"] = json!(warnings);
+    Ok(out)
 }
 
 #[cfg(test)]

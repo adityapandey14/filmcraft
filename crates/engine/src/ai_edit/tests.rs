@@ -52,3 +52,37 @@ fn a_bad_style_is_refused_without_touching_the_project() {
     assert!(s.execute("ai.autoEdit", json!({"items": items, "style": "no-such-style", "wait": true})).is_err());
     assert_eq!(s.project.sequences().count(), before);
 }
+
+#[test]
+fn a_video_type_sets_the_frame_and_saves_an_upload_kit() {
+    let (mut s, items) = two_clips("ai-edit-kit");
+    let folder = tmp_dir("ai-edit-kit-out");
+    let r = auto_edit(
+        &mut s,
+        json!({"items": items, "videoType": "travel vlog", "provider": "builtin", "transcribe": false, "title": "Goa trip", "kitFolder": folder.to_string_lossy(), "wait": true}),
+    );
+    let (w, h) = (r["width"].as_u64().unwrap(), r["height"].as_u64().unwrap());
+    assert!(w > h, "a travel vlog is wide: {r}");
+    let kit = &r["uploadKit"];
+    let files: Vec<&str> = kit["files"].as_array().unwrap_or_else(|| panic!("no kit files: {r}")).iter().filter_map(Value::as_str).collect();
+    for f in ["titles.txt", "description.txt", "tags.txt", "upload-guide.md", "kit.json"] {
+        assert!(files.contains(&f) && folder.join(f).is_file(), "{f} missing: {kit}");
+    }
+    assert!(files.iter().any(|f| f.starts_with("thumbnail-")), "{kit}");
+    let titles = std::fs::read_to_string(folder.join("titles.txt")).unwrap();
+    assert!(titles.contains("Goa trip"), "{titles}");
+
+    // the kit is written again for another type, with that type's drafts
+    let again = s.execute("ai.uploadKit", json!({"videoType": "short"})).unwrap();
+    assert_eq!(again["videoType"], "short");
+    assert!(again["metadata"]["hashtags"].as_array().unwrap().iter().any(|h| h == "#Shorts"), "{again}");
+}
+
+#[test]
+fn an_unknown_video_type_is_refused_and_the_kit_needs_an_edit_first() {
+    let (mut s, items) = two_clips("ai-edit-kit-bad");
+    assert!(s.execute("ai.uploadKit", json!({})).is_err());
+    let before = s.project.sequences().count();
+    assert!(s.execute("ai.autoEdit", json!({"items": items, "videoType": "no-such-type", "wait": true})).is_err());
+    assert_eq!(s.project.sequences().count(), before);
+}

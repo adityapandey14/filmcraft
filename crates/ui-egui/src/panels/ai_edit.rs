@@ -1,5 +1,5 @@
-//! Sequence ▸ AI Auto Edit: the AI Auto Edit… dialog (styles and their mix, planner, title and
-//! instructions, music and stickers) and the AI Providers… dialog (API keys, models, server
+//! Sequence ▸ AI Auto Edit: the AI Auto Edit… dialog (the kind of video to post, styles and their
+//! mix, planner, title and instructions, music, stickers and the upload kit) and the AI Providers… dialog (API keys, models, server
 //! addresses, music and sticker folders). Both only gather values: the engine commands
 //! `ai.autoEdit`, `ai.setProvider` and `ai.setLibrary` do the work, so the CLI and agents can do
 //! everything the dialogs do.
@@ -30,6 +30,9 @@ impl FormOwner for AutoEditOwner {
                 mix.push(format!("{style}:{weight:.0}"));
             }
         }
+        let video_type = f.text("videoType").filter(|t| *t != "none").map(str::to_string);
+        // with a video type, an untouched style (Auto alone) leaves the type's own mix in charge
+        let style_untouched = mix.is_empty() || mix == ["auto:100"];
         if mix.is_empty() {
             mix.push("auto".into());
         }
@@ -52,6 +55,13 @@ impl FormOwner for AutoEditOwner {
         }
         if let Some(a) = f.text("aspect").filter(|a| *a != "style") {
             p["aspect"] = json!(a);
+        }
+        if let Some(t) = video_type {
+            p["videoType"] = json!(t);
+            p["uploadKit"] = json!(f.bool("uploadKit").unwrap_or(true));
+            if style_untouched && let Some(m) = p.as_object_mut() {
+                m.remove("style");
+            }
         }
         match app.session.execute("ai.autoEdit", p) {
             Ok(_) => {
@@ -83,6 +93,10 @@ pub fn open_auto_edit(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Val
         .as_array()
         .map(|a| a.iter().map(|s| (s["id"].as_str().unwrap_or_default().to_string(), s["name"].as_str().unwrap_or_default().to_string())).collect())
         .unwrap_or_default();
+    let types: Vec<(String, String)> = app.session.execute("ai.videoTypes", json!({})).map_err(|e| e.to_string())?["videoTypes"]
+        .as_array()
+        .map(|a| a.iter().map(|t| (t["id"].as_str().unwrap_or_default().to_string(), t["name"].as_str().unwrap_or_default().to_string())).collect())
+        .unwrap_or_default();
     let default = info["default"].as_str().unwrap_or("builtin").to_string();
     let providers: Vec<(String, String)> = info["providers"]
         .as_array()
@@ -100,7 +114,18 @@ pub fn open_auto_edit(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Val
         })
         .unwrap_or_default();
     let form = HostedParamDialog::new(ctx, "aiAutoEdit", DialogFields::new(), move |_| {
-        let mut rows = vec![Param::section(tl!("Style"))];
+        let mut type_options: Vec<(String, Label)> = vec![("none".into(), tl!("None (use the styles below)").into())];
+        type_options.extend(types.iter().map(|(id, name)| (id.clone(), name.clone().into())));
+        let mut rows = vec![
+            Param::section(tl!("Video Type")),
+            Param::new("videoType", tl!("Kind of Video"), ParamKind::choice(type_options, Some("none".into())))
+                .searchable()
+                .tooltip(tl!("The kind of video you are posting, such as a Short, a vlog, a tutorial or a podcast episode: it sets the styles, frame and length the way such videos are usually cut")),
+            Param::new("uploadKit", tl!("Save an upload kit"), ParamKind::bool(true)).tooltip(tl!(
+                "Title ideas, a description with chapters, tags, thumbnail frames, a caption file and an upload guide, written with the AI model below when it has a key"
+            )),
+            Param::section(tl!("Style")),
+        ];
         for k in 1..=SLOTS {
             let (default_style, default_weight) = if k == 1 { ("auto", 100.0) } else { ("none", 50.0) };
             rows.push(
@@ -119,7 +144,7 @@ pub fn open_auto_edit(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Val
             tl!("Frame"),
             ParamKind::choice(
                 vec![
-                    ("style".into(), tl!("As the style says").into()),
+                    ("style".into(), tl!("As the video type or style says").into()),
                     ("9:16".into(), tl!("9:16 vertical (Reels, Shorts, TikTok)").into()),
                     ("16:9".into(), tl!("16:9 wide").into()),
                     ("1:1".into(), tl!("1:1 square").into()),

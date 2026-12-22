@@ -34,6 +34,53 @@ Stickers are placed on funny, surprising or hype moments (for example a joke in 
 
 `ai.lastResult` and the toast after each edit list every music cue and sticker with its source and the planner's reason.
 
+## Video types and the upload kit
+
+Pick **Kind of Video** at the top of AI Auto Edit… (`videoType` in `ai.autoEdit`; `ai.videoTypes` lists them) to cut the footage the way that kind of video is usually made and posted. A type sets the style mix, the frame, the length, how long the opening hook is, and adds instructions for the planner; anything you set yourself (style, frame, captions) still wins.
+
+| Type | Frame | Typical length | How it is cut |
+| --- | --- | --- | --- |
+| `short` | 9:16 | 45 s (Shorts can be up to 3 min) | hook in the first 2 s, one idea, loop-friendly ending |
+| `vlog` | 16:9 | 10 min | teaser of the best moment, then the day in order |
+| `travel_vlog` | 16:9 | 12 min | opening montage on music, then place by place |
+| `tutorial` | 16:9 | 8 min | finished result first, then step by step, instructions never cut |
+| `review` | 16:9 | 9 min | verdict teased, close-ups, good and bad, verdict |
+| `unboxing` | 16:9 | 6 min | reveal flashed first, box to close-ups |
+| `reaction` | 16:9 | 10 min | biggest reaction first, dead air cut |
+| `podcast` | 16:9 | full episode | 30–60 s cold open, then the conversation in order |
+| `podcast_clips` | 9:16 | 60 s | the single most quotable exchange |
+| `gaming` | 16:9 | 10 min | best play first, replays in slow motion, hype stickers |
+| `listicle` | 16:9 | 10 min | number one teased, items one by one, best last |
+| `challenge` | 16:9 | 14 min | stakes up front, rising tension, outcome at the end |
+| `documentary` | 16:9 | 20 min | a question up front, acts, narration kept whole |
+| `music_video` | 16:9 | 4 min | cut on the beat, strong look, no captions |
+| `live_highlights` | 16:9 | 10 min | the best stream moments, setup and payoff kept together |
+| `with_me` | 16:9 | 30 min | calm, long shots, soft music, no stickers |
+| `behind_the_scenes` | 16:9 | 8 min | the finished thing first, then the making |
+| `event_film` | 16:9 | 10 min | trailer-like opening, vows and speeches kept whole |
+| `ride_vlog` | 16:9 | 15 min | best stretch of road first, then the route |
+
+With a type, the edit also gets **chapter markers** on the sequence, and an **upload kit** is saved (switch it off with **Save an upload kit**, `uploadKit: false`; ask for one without a type with `uploadKit: true`):
+
+| File | What it holds |
+| --- | --- |
+| `titles.txt` | 3 to 5 title ideas, each at most 100 characters |
+| `description.txt` | opening lines on what the video is about, the chapter list, a music credit for FilmCraft's own music, up to 3 hashtags; at most 5000 characters |
+| `tags.txt` | search tags, under 500 characters in all |
+| `chapters.txt` | `00:00 Intro`… — at least three, the first at 0:00, each 10 s or longer, so the site shows them |
+| `thumbnail-1.jpg`… | the best frames for a thumbnail (well exposed, colourful, people, not blurred), spread over the video, in the sequence's frame size |
+| `captions.srt` | the edit's captions, when it has them |
+| `upload-guide.md` | the export preset and bitrate, every item above, the end screen window (the last 20 s of a video of 25 s or more) and checks: a vertical video over 3 minutes posts as a regular video, only vertical or square videos count as Shorts, and a Short over one minute with any copyright claim is blocked (music from your own folder could be claimed; FilmCraft's generated music is original) |
+| `kit.json` | all of it for scripts |
+
+Title, description, tags and a few words for the thumbnail are written by the AI model you chose for the edit, when it has a key (Gemini, Claude, ChatGPT, Ollama, an OpenAI compatible server or Apple's on-device model). The model gets the same summary as the planner (labels, clip names, what is said) and never the video. Without a model, or when it fails, FilmCraft's own templates for the type write them and the guide says why. Chapter times are always FilmCraft's own, so they match the edit.
+
+The kit goes to `Upload Kits/<sequence>` beside the saved project, else to `Upload Kits` in FilmCraft's data folder, or to `kitFolder`. Sequence ▸ AI Auto Edit ▸ Save Upload Kit (`ai.uploadKit`) writes it again for the last AI edit, with new thumbnails and captions from the sequence as it is now; `videoType` or `title` there redrafts the text for another type. Chapters and timings come from the AI edit as it was built, so redo the kit after big changes to the cut.
+
+FilmCraft never uploads anything: you post the video and paste the kit yourself.
+
+Sources for the posting rules: YouTube Help pages on recommended upload encoding settings, video chapters, custom thumbnails, three-minute Shorts, end screens, editing video settings (title and description limits) and supported subtitle files.
+
 ## Apple on-device model
 
 The helper in `tools/apple-ai-helper` is a small Swift command line program, because Apple's Foundation Models and Vision frameworks have no Rust bindings. It is optional and separate from the Rust app (a departure from the Rust-only rule, kept outside the workspace). Build it on the Mac as its README says and put `filmcraft-apple-ai` on your `PATH`, in `~/.local/bin`, or beside the FilmCraft executable. AI Providers… shows whether it was found and whether Apple Intelligence is ready.
@@ -42,6 +89,9 @@ The helper in `tools/apple-ai-helper` is a small Swift command line program, bec
 
 ```
 ai.autoEdit {"style":"reels:60,travel:40","provider":"gemini","aspect":"9:16","title":"Goa trip","notes":"keep the sunset shots","wait":true}
+ai.autoEdit {"videoType":"travel_vlog","provider":"claude","title":"Goa trip","wait":true}
+ai.videoTypes {}
+ai.uploadKit {"videoType":"short","folder":"~/Desktop/Goa kit"}
 ai.providers {"check":true}
 ai.generateMusic {"mood":"chill","seconds":45}
 ```

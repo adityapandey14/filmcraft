@@ -1,6 +1,6 @@
 [package]
 name = "filmcraft-ai-edit"
-description = "FilmCraft AI auto edit: editing style presets and style mixing, the footage summary sent to a model, edit plans and their checks, the built-in planner, and the model providers (Apple on-device, Ollama, Gemini, Claude, OpenAI and OpenAI-compatible servers)"
+description = "FilmCraft AI auto edit: editing style presets and style mixing, video types and upload kits, the footage summary sent to a model, edit plans and their checks, the built-in planner, and the model providers (Apple on-device, Ollama, Gemini, Claude, OpenAI and OpenAI-compatible servers)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
