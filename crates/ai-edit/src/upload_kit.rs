@@ -206,6 +206,56 @@ const STOP: &[&str] = &[
     "camera",
     "light",
     "person",
+    "does",
+    "doing",
+    "done",
+    "before",
+    "after",
+    "again",
+    "always",
+    "almost",
+    "around",
+    "every",
+    "above",
+    "below",
+    "many",
+    "most",
+    "being",
+    "said",
+    "says",
+    "tomorrow",
+    "yesterday",
+    "thank",
+    "thanks",
+    "please",
+    "ready",
+    "wait",
+    "left",
+    "last",
+    "next",
+    "first",
+    "biggest",
+    "little",
+    "everyone",
+    "someone",
+    "sure",
+    "honestly",
+    "pretty",
+    "nice",
+    "come",
+    "coming",
+    "came",
+    "take",
+    "took",
+    "give",
+    "gave",
+    "tell",
+    "told",
+    "talk",
+    "talking",
+    "went",
+    "getting",
+    "gets",
 ];
 
 fn is_word(w: &str) -> bool {
@@ -317,7 +367,17 @@ fn part_title(ctx: &VideoContext, plan: &EditPlan, from: usize, to: usize) -> Op
     for sg in segs {
         let Some(clip) = ctx.clips.get(sg.clip) else { continue };
         if let Some(s) = clip.sentences.iter().find(|s| s.start >= sg.start - 0.2 && s.start < sg.end) {
-            let words: Vec<&str> = s.text.split_whitespace().take(6).collect();
+            let mut words: Vec<&str> = s.text.split_whitespace().take(6).collect();
+            // end at a clause ("Today is a big day, I" → "Today is a big day") and not on a little word
+            if let Some(k) = words.iter().position(|w| w.ends_with([',', '.', '!', '?', ';', ':']))
+                && k >= 1
+            {
+                words.truncate(k + 1);
+            }
+            let small = ["a", "an", "the", "i", "to", "of", "and", "is", "it", "we", "you", "at", "on", "for", "that", "with", "my", "our", "in", "so", "but"];
+            while words.len() > 2 && words.last().is_some_and(|w| small.contains(&w.to_lowercase().as_str())) {
+                words.pop();
+            }
             if words.len() >= 2 {
                 let phrase = words.join(" ");
                 return Some(capitalise(phrase.trim_end_matches(['.', ',', '!', '?', ';', ':'])));
@@ -553,7 +613,7 @@ fn make_tags(topic: &str, ctx: &VideoContext, video_type: Option<&VideoType>, ex
     candidates.extend(frequent_words(ctx, false).into_iter().take(6));
     if let Some(t) = video_type {
         candidates.extend(t.tags.iter().map(|s| s.to_string()));
-        candidates.extend(t.tags.iter().take(2).map(|s| format!("{} {s}", topic.to_lowercase())));
+        candidates.extend(t.tags.iter().take(2).filter(|s| !repeats_topic(&format!("{{topic}} {s}"), topic)).map(|s| format!("{} {s}", topic.to_lowercase())));
     }
     candidates.extend(frequent_words(ctx, true).into_iter().take(4));
     let mut out: Vec<String> = Vec::new();
@@ -582,7 +642,10 @@ fn repeats_topic(pattern: &str, topic: &str) -> bool {
     let Some((before, after)) = pattern.to_lowercase().split_once("{topic}").map(|(a, b)| (a.to_string(), b.to_string())) else { return false };
     let (b, a) = (words(&before), words(&after));
     let phrase_in_topic = |w: &[String]| w.len() >= 2 && format!(" {} ", t.join(" ")).contains(&format!(" {} ", w.join(" ")));
-    b.last().is_some_and(|w| t.first() == Some(w)) || a.first().is_some_and(|w| t.last() == Some(w)) || phrase_in_topic(&a) || phrase_in_topic(&b)
+    // the subject's last words open what follows it, or its first words close what comes before
+    let overlap_after = (1..=a.len().min(t.len())).any(|n| t[t.len() - n..] == a[..n]);
+    let overlap_before = (1..=b.len().min(t.len())).any(|n| b[b.len() - n..] == t[..n]);
+    overlap_after || overlap_before || phrase_in_topic(&a) || phrase_in_topic(&b)
 }
 
 /// Titles, description and tags from the type's templates, with no model.
@@ -1015,6 +1078,7 @@ mod tests {
     fn titles_dont_say_the_subject_twice() {
         assert!(repeats_topic("{topic} with me", "Study with me"));
         assert!(repeats_topic("{topic} stream highlights", "Breakout stream"));
+        assert!(repeats_topic("{topic} with me (real time)", "Study with me"));
         assert!(!repeats_topic("{topic} | vlog", "Market day"));
     }
 
