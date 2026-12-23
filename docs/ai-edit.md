@@ -60,7 +60,9 @@ Pick **Kind of Video** at the top of AI Auto Edit… (`videoType` in `ai.autoEdi
 | `event_film` | 16:9 | 10 min | trailer-like opening, vows and speeches kept whole |
 | `ride_vlog` | 16:9 | 15 min | best stretch of road first, then the route |
 
-With a type, the edit also gets **chapter markers** on the sequence, and an **upload kit** is saved (switch it off with **Save an upload kit**, `uploadKit: false`; ask for one without a type with `uploadKit: true`):
+Every type but `music_video` keeps spoken sentences whole, also where the camera angle changes in the middle of one, and leaves out the silences of someone talking to the camera; footage nobody speaks in is spread between the spoken parts instead of waiting at the end. `vlog`, `unboxing`, `reaction`, `podcast`, `gaming`, `event_film` and `ride_vlog` open cold: their strongest moments play once at the start and again in their place. `short` and `podcast_clips` keep to one continuous stretch of talk rather than the best lines from all over the footage, opened by its punchiest line.
+
+With a type, the edit also gets **chapter markers** on the sequence (not for `short` and `podcast_clips`, where the site shows none), and an **upload kit** is saved (switch it off with **Save an upload kit**, `uploadKit: false`; ask for one without a type with `uploadKit: true`):
 
 | File | What it holds |
 | --- | --- |

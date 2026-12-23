@@ -30,6 +30,15 @@ pub struct VideoType {
     pub end_screen: bool,
     /// Captions on by default.
     pub captions: bool,
+    /// Never cut inside a sentence and leave out the silences of people talking, whatever the
+    /// style mix would do.
+    pub keep_speech: bool,
+    /// Seconds of the strongest moments replayed at the start as a cold open (0 for none).
+    pub teaser_seconds: f64,
+    /// One continuous stretch of talk, not lines from all over the footage.
+    pub one_moment: bool,
+    /// Calm and steady: long shots, no speed changes, no punch-ins.
+    pub steady: bool,
     /// Title patterns for the built-in drafts; `{topic}` is the subject.
     pub titles: &'static [&'static str],
     /// Words that suit this type's tags.
@@ -49,12 +58,28 @@ impl VideoType {
         styles::parse_mix(self.style).unwrap_or_default()
     }
 
+    /// What the type says about cutting, over any style: whole sentences, the cold open and one
+    /// continuous moment.
+    pub fn shape(&self, p: &mut StyleParams) {
+        p.keep_speech |= self.keep_speech;
+        p.teaser_seconds = self.teaser_seconds;
+        p.one_moment = self.one_moment;
+        if self.steady {
+            p.shot_seconds = p.shot_seconds.max(8.0);
+            p.max_shot_seconds = p.max_shot_seconds.max(p.shot_seconds * 2.0);
+            p.min_shot_seconds = p.min_shot_seconds.max(3.0);
+            (p.slow_rate, p.fast_rate, p.zoom_rate, p.sticker_rate) = (0.0, 0.0, 0.0, 0.0);
+            p.transitions.retain(|(t, _)| t == "cut" || t == "cross_dissolve");
+        }
+    }
+
     /// The mixed style with this type's frame shape, length and captions.
     pub fn style_params(&self) -> Option<StyleParams> {
         let mut p = styles::mix(&self.weights())?;
         p.aspect = self.aspect;
         p.target_seconds = self.target_seconds;
         p.captions = self.captions;
+        self.shape(&mut p);
         Some(p)
     }
 }
@@ -74,7 +99,11 @@ pub fn video_types() -> Vec<VideoType> {
             chapters: false,
             end_screen: false,
             captions: true,
-            titles: &["Wait for the end… {topic}", "{topic} in 60 seconds", "You won't believe this {topic}"],
+            keep_speech: true,
+            teaser_seconds: 4.0,
+            one_moment: true,
+            steady: false,
+            titles: &["Wait for the end: {topic}", "{topic} in 60 seconds", "This surprised me: {topic}"],
             tags: &["shorts", "short video", "viral"],
             thumbnail: "A clear face or the key moment, vertical; Shorts use a frame of the video",
         },
@@ -90,7 +119,11 @@ pub fn video_types() -> Vec<VideoType> {
             chapters: true,
             end_screen: true,
             captions: true,
-            titles: &["A day in my life: {topic}", "{topic} | vlog", "I spent a day {topic}", "{topic}: what really happened"],
+            keep_speech: true,
+            teaser_seconds: 12.0,
+            one_moment: false,
+            steady: false,
+            titles: &["A day in my life: {topic}", "{topic} | vlog", "{topic}: what really happened"],
             tags: &["vlog", "day in my life", "daily vlog", "lifestyle"],
             thumbnail: "Your face with a clear emotion next to the day's most interesting place or thing",
         },
@@ -106,7 +139,11 @@ pub fn video_types() -> Vec<VideoType> {
             chapters: true,
             end_screen: true,
             captions: true,
-            titles: &["{topic} travel vlog", "{topic}: how to spend 3 days", "First time in {topic}", "{topic} | travel guide"],
+            keep_speech: true,
+            teaser_seconds: 0.0,
+            one_moment: false,
+            steady: false,
+            titles: &["{topic} | travel vlog", "{topic}: what to see and do", "First time: {topic}", "{topic} | travel guide"],
             tags: &["travel vlog", "travel", "travel guide", "trip"],
             thumbnail: "The most striking landscape or landmark, bright and colourful, with you in it",
         },
@@ -122,7 +159,11 @@ pub fn video_types() -> Vec<VideoType> {
             chapters: true,
             end_screen: true,
             captions: true,
-            titles: &["How to {topic} (step by step)", "{topic} tutorial for beginners", "The easiest way to {topic}", "{topic}: complete guide"],
+            keep_speech: true,
+            teaser_seconds: 0.0,
+            one_moment: false,
+            steady: false,
+            titles: &["{topic}: step by step", "{topic} tutorial for beginners", "{topic}, the easy way", "{topic}: complete guide"],
             tags: &["tutorial", "how to", "step by step", "beginners guide"],
             thumbnail: "The finished result, big and clear, with a short promise like EASY or 5 MIN",
         },
@@ -138,6 +179,10 @@ pub fn video_types() -> Vec<VideoType> {
             chapters: true,
             end_screen: true,
             captions: true,
+            keep_speech: true,
+            teaser_seconds: 0.0,
+            one_moment: false,
+            steady: false,
             titles: &["{topic} review: worth it?", "I tried {topic} for a week", "{topic}: the honest truth", "Don't buy {topic} before watching this"],
             tags: &["review", "honest review", "worth it", "unboxing"],
             thumbnail: "The product held up close next to your reaction, with a one-word verdict",
@@ -154,6 +199,10 @@ pub fn video_types() -> Vec<VideoType> {
             chapters: true,
             end_screen: true,
             captions: true,
+            keep_speech: true,
+            teaser_seconds: 8.0,
+            one_moment: false,
+            steady: false,
             titles: &["Unboxing {topic}", "{topic} first look", "{topic}: what's in the box?"],
             tags: &["unboxing", "first look", "first impressions"],
             thumbnail: "The product half out of the box with a surprised face",
@@ -170,6 +219,10 @@ pub fn video_types() -> Vec<VideoType> {
             chapters: true,
             end_screen: true,
             captions: true,
+            keep_speech: true,
+            teaser_seconds: 8.0,
+            one_moment: false,
+            steady: false,
             titles: &["Reacting to {topic}", "My honest reaction to {topic}", "{topic} - reaction"],
             tags: &["reaction", "commentary", "reacting"],
             thumbnail: "Your strongest reaction face, big, with the topic beside it",
@@ -186,6 +239,10 @@ pub fn video_types() -> Vec<VideoType> {
             chapters: true,
             end_screen: true,
             captions: false,
+            keep_speech: true,
+            teaser_seconds: 45.0,
+            one_moment: false,
+            steady: false,
             titles: &["{topic} | podcast", "{topic}: the full conversation", "We need to talk about {topic}"],
             tags: &["podcast", "full episode", "interview", "conversation"],
             thumbnail: "The guest's face and yours with a short quote of the episode's strongest line",
@@ -202,6 +259,10 @@ pub fn video_types() -> Vec<VideoType> {
             chapters: false,
             end_screen: false,
             captions: true,
+            keep_speech: true,
+            teaser_seconds: 5.0,
+            one_moment: true,
+            steady: false,
             titles: &["\"{topic}\"", "The truth about {topic}"],
             tags: &["podcast clips", "shorts", "podcast"],
             thumbnail: "The speaker mid-sentence with the quote as text",
@@ -218,7 +279,11 @@ pub fn video_types() -> Vec<VideoType> {
             chapters: true,
             end_screen: true,
             captions: false,
-            titles: &["{topic} highlights", "My best {topic} moments", "{topic} but everything goes wrong"],
+            keep_speech: true,
+            teaser_seconds: 10.0,
+            one_moment: false,
+            steady: false,
+            titles: &["{topic} highlights", "My best {topic} moments", "{topic}: the best plays"],
             tags: &["gaming", "highlights", "gameplay", "funny moments"],
             thumbnail: "The most dramatic game moment with your reaction in a corner",
         },
@@ -234,7 +299,11 @@ pub fn video_types() -> Vec<VideoType> {
             chapters: true,
             end_screen: true,
             captions: true,
-            titles: &["Top 10 {topic}", "7 {topic} you need to know", "{topic}: ranked from worst to best"],
+            keep_speech: true,
+            teaser_seconds: 0.0,
+            one_moment: false,
+            steady: false,
+            titles: &["{topic}, ranked", "{topic} you need to know", "{topic}: from worst to best"],
             tags: &["top 10", "list", "ranking", "best"],
             thumbnail: "The best item big with a number on it",
         },
@@ -250,7 +319,11 @@ pub fn video_types() -> Vec<VideoType> {
             chapters: true,
             end_screen: true,
             captions: true,
-            titles: &["I tried {topic} for 24 hours", "{topic} challenge", "Can we {topic}?"],
+            keep_speech: true,
+            teaser_seconds: 0.0,
+            one_moment: false,
+            steady: false,
+            titles: &["I tried the {topic} challenge", "{topic} challenge", "Can I do it? {topic}"],
             tags: &["challenge", "24 hours", "experiment"],
             thumbnail: "The challenge in one picture with high stakes, faces showing emotion",
         },
@@ -266,6 +339,10 @@ pub fn video_types() -> Vec<VideoType> {
             chapters: true,
             end_screen: true,
             captions: true,
+            keep_speech: true,
+            teaser_seconds: 0.0,
+            one_moment: false,
+            steady: false,
             titles: &["The story of {topic}", "Why {topic} matters", "{topic}: explained"],
             tags: &["documentary", "video essay", "explained", "story"],
             thumbnail: "One striking, cinematic image with a short intriguing text",
@@ -282,6 +359,10 @@ pub fn video_types() -> Vec<VideoType> {
             chapters: false,
             end_screen: true,
             captions: false,
+            keep_speech: false,
+            teaser_seconds: 0.0,
+            one_moment: false,
+            steady: false,
             titles: &["{topic} (Official Music Video)", "{topic} - music video"],
             tags: &["music video", "music", "song"],
             thumbnail: "The artist in the video's look, clean, with the song name",
@@ -298,6 +379,10 @@ pub fn video_types() -> Vec<VideoType> {
             chapters: true,
             end_screen: true,
             captions: true,
+            keep_speech: true,
+            teaser_seconds: 0.0,
+            one_moment: false,
+            steady: false,
             titles: &["{topic} stream highlights", "Best of {topic} live", "{topic}: the stream that went wrong"],
             tags: &["stream highlights", "livestream", "best moments"],
             thumbnail: "The biggest reaction of the stream",
@@ -314,6 +399,10 @@ pub fn video_types() -> Vec<VideoType> {
             chapters: true,
             end_screen: true,
             captions: false,
+            keep_speech: true,
+            teaser_seconds: 0.0,
+            one_moment: false,
+            steady: true,
             titles: &["{topic} with me", "Calm {topic} with me", "{topic} with me (real time)"],
             tags: &["with me", "relaxing", "ambient", "real time"],
             thumbnail: "A cosy, calm, well-lit scene of the activity",
@@ -330,6 +419,10 @@ pub fn video_types() -> Vec<VideoType> {
             chapters: true,
             end_screen: true,
             captions: true,
+            keep_speech: true,
+            teaser_seconds: 0.0,
+            one_moment: false,
+            steady: false,
             titles: &["Behind the scenes: {topic}", "How we made {topic}", "Making {topic}"],
             tags: &["behind the scenes", "making of", "bts"],
             thumbnail: "The set or workspace with the finished thing",
@@ -346,6 +439,10 @@ pub fn video_types() -> Vec<VideoType> {
             chapters: true,
             end_screen: false,
             captions: false,
+            keep_speech: true,
+            teaser_seconds: 20.0,
+            one_moment: false,
+            steady: false,
             titles: &["{topic} | wedding film", "{topic} - highlights", "{topic}: our day"],
             tags: &["wedding film", "wedding highlights", "event"],
             thumbnail: "The couple or the main moment, warm and cinematic",
@@ -362,6 +459,10 @@ pub fn video_types() -> Vec<VideoType> {
             chapters: true,
             end_screen: true,
             captions: true,
+            keep_speech: true,
+            teaser_seconds: 15.0,
+            one_moment: false,
+            steady: false,
             titles: &["{topic} ride", "Riding to {topic}", "{topic} | moto vlog"],
             tags: &["moto vlog", "ride", "motorcycle", "road trip"],
             thumbnail: "The bike on the most scenic road",

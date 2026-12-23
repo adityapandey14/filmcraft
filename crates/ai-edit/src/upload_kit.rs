@@ -271,7 +271,9 @@ fn frequent_words(ctx: &VideoContext, from_speech: bool) -> Vec<String> {
         }
     }
     counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    counts.into_iter().map(|(w, _)| w).collect()
+    // a word said once is no subject ("almost", "around")
+    let min = if from_speech { 2 } else { 1 };
+    counts.into_iter().filter(|(_, n)| *n >= min).map(|(w, _)| w).collect()
 }
 
 /// The video's subject: the user's title, else a meaningful clip name, else what the frames show
@@ -349,7 +351,8 @@ fn part_title(ctx: &VideoContext, plan: &EditPlan, from: usize, to: usize) -> Op
 /// can't hold three chapters of 10 seconds.
 pub fn chapters(plan: &EditPlan, ctx: &VideoContext, video_type: Option<&VideoType>) -> Vec<Chapter> {
     let total = plan.edit_seconds();
-    if plan.segments.is_empty() || total < CHAPTER_MIN_SECONDS * CHAPTERS_MIN as f64 {
+    // Shorts and clips show no chapters
+    if video_type.is_some_and(|t| !t.chapters) || plan.segments.is_empty() || total < CHAPTER_MIN_SECONDS * CHAPTERS_MIN as f64 {
         return Vec::new();
     }
     let starts = plan.segment_starts();
@@ -410,6 +413,9 @@ pub fn chapters(plan: &EditPlan, ctx: &VideoContext, video_type: Option<&VideoTy
             "Intro".to_string()
         } else {
             match (id, words) {
+                // the speaker already numbers it ("Step two, add…", "Number three, eggs")
+                ("tutorial", Some(w)) if w.to_lowercase().starts_with("step ") => w,
+                ("listicle", Some(w)) if w.to_lowercase().starts_with("number ") => w,
                 ("tutorial", Some(w)) => format!("Step {number}: {w}"),
                 ("tutorial", None) => format!("Step {number}"),
                 ("listicle", Some(w)) => format!("#{} {w}", bounds.len() - n),
@@ -567,6 +573,18 @@ fn make_tags(topic: &str, ctx: &VideoContext, video_type: Option<&VideoType>, ex
     out
 }
 
+/// A title pattern that would say the subject's own words twice ("Study with me with me",
+/// "Breakout stream stream highlights").
+fn repeats_topic(pattern: &str, topic: &str) -> bool {
+    let topic = topic.to_lowercase();
+    let words = |s: &str| s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    let t = words(&topic);
+    let Some((before, after)) = pattern.to_lowercase().split_once("{topic}").map(|(a, b)| (a.to_string(), b.to_string())) else { return false };
+    let (b, a) = (words(&before), words(&after));
+    let phrase_in_topic = |w: &[String]| w.len() >= 2 && format!(" {} ", t.join(" ")).contains(&format!(" {} ", w.join(" ")));
+    b.last().is_some_and(|w| t.first() == Some(w)) || a.first().is_some_and(|w| t.last() == Some(w)) || phrase_in_topic(&a) || phrase_in_topic(&b)
+}
+
 /// Titles, description and tags from the type's templates, with no model.
 pub fn builtin_metadata(input: &KitInput, chapters: &[Chapter]) -> Metadata {
     let topic = topic(input.ctx, input.user_title);
@@ -577,6 +595,9 @@ pub fn builtin_metadata(input: &KitInput, chapters: &[Chapter]) -> Metadata {
         titles.push(t.to_string());
     }
     for p in patterns {
+        if repeats_topic(p, &topic) {
+            continue;
+        }
         let t = p.replace("{topic}", &topic);
         if !titles.contains(&t) {
             titles.push(t);
@@ -991,6 +1012,13 @@ mod tests {
     }
 
     #[test]
+    fn titles_dont_say_the_subject_twice() {
+        assert!(repeats_topic("{topic} with me", "Study with me"));
+        assert!(repeats_topic("{topic} stream highlights", "Breakout stream"));
+        assert!(!repeats_topic("{topic} | vlog", "Market day"));
+    }
+
+    #[test]
     fn chapters_follow_the_site_rules() {
         let (ctx, plan) = footage(60, 6.0);
         let vt = video_types::find("travel_vlog");
@@ -1000,7 +1028,9 @@ mod tests {
         assert!(ch.windows(2).all(|w| w[0].start < w[1].start));
         // a clip too short for three chapters gets none
         let (ctx, plan) = footage(4, 5.0);
-        assert!(chapters(&plan, &ctx, vt.as_ref()).is_empty());
+        assert!(chapters(&plan, &ctx, vt.as_ref()).is_empty()); // nor does a type the site shows no chapters for, however long
+        let (ctx, plan) = footage(60, 6.0);
+        assert!(chapters(&plan, &ctx, video_types::find("short").as_ref()).is_empty());
     }
 
     #[test]

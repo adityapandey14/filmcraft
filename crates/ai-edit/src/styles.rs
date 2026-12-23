@@ -145,6 +145,14 @@ pub struct StyleParams {
     pub music_db: f64,
     /// Meme stickers: about how many per piece (0 none, 0.15 one piece in seven).
     pub sticker_rate: f64,
+    /// A cold open: the strongest moments, up to this many seconds, played once more at the start
+    /// before the edit runs in order (0 for none).
+    #[serde(default)]
+    pub teaser_seconds: f64,
+    /// One continuous stretch of talk (a clip of a conversation) rather than the best lines from
+    /// all over the footage.
+    #[serde(default)]
+    pub one_moment: bool,
 }
 
 /// One preset.
@@ -200,6 +208,8 @@ pub fn presets() -> Vec<StylePreset> {
                 music_mood: "upbeat".into(),
                 music_db: -10.0,
                 sticker_rate: 0.15,
+                teaser_seconds: 0.0,
+                one_moment: false,
             },
         },
         StylePreset {
@@ -237,6 +247,8 @@ pub fn presets() -> Vec<StylePreset> {
                 music_mood: "upbeat".into(),
                 music_db: -16.0,
                 sticker_rate: 0.1,
+                teaser_seconds: 0.0,
+                one_moment: false,
             },
         },
         StylePreset {
@@ -274,6 +286,8 @@ pub fn presets() -> Vec<StylePreset> {
                 music_mood: "chill".into(),
                 music_db: -22.0,
                 sticker_rate: 0.0,
+                teaser_seconds: 0.0,
+                one_moment: false,
             },
         },
         StylePreset {
@@ -311,6 +325,8 @@ pub fn presets() -> Vec<StylePreset> {
                 music_mood: "chill".into(),
                 music_db: -22.0,
                 sticker_rate: 0.1,
+                teaser_seconds: 0.0,
+                one_moment: false,
             },
         },
         StylePreset {
@@ -348,6 +364,8 @@ pub fn presets() -> Vec<StylePreset> {
                 music_mood: "chill".into(),
                 music_db: -20.0,
                 sticker_rate: 0.08,
+                teaser_seconds: 0.0,
+                one_moment: false,
             },
         },
         StylePreset {
@@ -404,6 +422,8 @@ pub fn presets() -> Vec<StylePreset> {
                 music_mood: "epic".into(),
                 music_db: -8.0,
                 sticker_rate: 0.03,
+                teaser_seconds: 0.0,
+                one_moment: false,
             },
         },
         StylePreset {
@@ -441,6 +461,8 @@ pub fn presets() -> Vec<StylePreset> {
                 music_mood: "energetic".into(),
                 music_db: -8.0,
                 sticker_rate: 0.06,
+                teaser_seconds: 0.0,
+                one_moment: false,
             },
         },
         StylePreset {
@@ -480,6 +502,8 @@ pub fn presets() -> Vec<StylePreset> {
                 music_mood: "romantic".into(),
                 music_db: -10.0,
                 sticker_rate: 0.0,
+                teaser_seconds: 0.0,
+                one_moment: false,
             },
         },
         StylePreset {
@@ -517,6 +541,8 @@ pub fn presets() -> Vec<StylePreset> {
                 music_mood: "epic".into(),
                 music_db: -10.0,
                 sticker_rate: 0.0,
+                teaser_seconds: 0.0,
+                one_moment: false,
             },
         },
         StylePreset {
@@ -554,6 +580,8 @@ pub fn presets() -> Vec<StylePreset> {
                 music_mood: "energetic".into(),
                 music_db: -6.0,
                 sticker_rate: 0.0,
+                teaser_seconds: 0.0,
+                one_moment: false,
             },
         },
         StylePreset {
@@ -591,6 +619,8 @@ pub fn presets() -> Vec<StylePreset> {
                 music_mood: "energetic".into(),
                 music_db: -10.0,
                 sticker_rate: 0.1,
+                teaser_seconds: 0.0,
+                one_moment: false,
             },
         },
         StylePreset {
@@ -628,6 +658,8 @@ pub fn presets() -> Vec<StylePreset> {
                 music_mood: "emotional".into(),
                 music_db: -22.0,
                 sticker_rate: 0.0,
+                teaser_seconds: 0.0,
+                one_moment: false,
             },
         },
     ]
@@ -790,6 +822,8 @@ pub fn mix(weights: &[StyleWeight]) -> Option<StyleParams> {
         music_mood: heaviest.music_mood.clone(),
         music_db: avg(&|p| p.music_db),
         sticker_rate: avg(&|p| p.sticker_rate),
+        teaser_seconds: avg(&|p| p.teaser_seconds),
+        one_moment: vote(&|p| p.one_moment),
     })
 }
 

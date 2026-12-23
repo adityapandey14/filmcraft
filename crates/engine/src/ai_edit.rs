@@ -803,6 +803,7 @@ fn run_job(req: &AutoRequest, work: Vec<(Work, f64)>, rate: f64, prog: &filmcraf
     let mut style = styles::mix(&weights).ok_or("no known style in the mix")?;
     if let Some(vt) = &req.video_type {
         style.target_seconds = vt.target_seconds;
+        vt.shape(&mut style);
     }
     if let Some(a) = req.aspect {
         style.aspect = a;
