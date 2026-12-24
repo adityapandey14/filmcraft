@@ -4,7 +4,7 @@ use filmcraft_media::DemoScene;
 use serde_json::{Value, json};
 
 use crate::Session;
-use crate::media_test_util::{make_movie, session_with, tmp_dir};
+use crate::media_test_util::{make_movie, make_movie_with_black, session_with, tmp_dir};
 
 fn two_clips(name: &str) -> (Session, Vec<u64>) {
     let dir = tmp_dir(name);
@@ -85,4 +85,22 @@ fn an_unknown_video_type_is_refused_and_the_kit_needs_an_edit_first() {
     let before = s.project.sequences().count();
     assert!(s.execute("ai.autoEdit", json!({"items": items, "videoType": "no-such-type", "wait": true})).is_err());
     assert_eq!(s.project.sequences().count(), before);
+}
+
+#[test]
+fn black_stretches_inside_a_clip_are_left_out_of_the_edit() {
+    let dir = tmp_dir("ai-edit-black");
+    let a = dir.join("takes.mov");
+    // two takes with a second of black between them (frames 48 to 72 at 24 fps)
+    make_movie_with_black(&a, DemoScene::OceanSunset, 160, 90, &[(0, 48), (72, 48)]);
+    let (mut s, items, _) = session_with(&[&a]);
+    let items: Vec<u64> = items.iter().map(|i| i.0).collect();
+    let r = auto_edit(&mut s, json!({"items": items, "style": "documentary", "provider": "builtin", "transcribe": false, "music": false, "wait": true}));
+    let edit = r["edit"].as_array().unwrap_or_else(|| panic!("no edit: {r}"));
+    assert!(!edit.is_empty(), "{r}");
+    for e in edit {
+        let (from, to) = (e["in"].as_f64().unwrap(), e["out"].as_f64().unwrap());
+        // nothing of the black second plays (a frame of slack at each edge)
+        assert!(to <= 2.0 + 0.05 || from >= 3.0 - 0.05, "{e}");
+    }
 }

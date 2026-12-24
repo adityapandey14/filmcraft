@@ -1056,7 +1056,7 @@ mod tests {
             .iter()
             .map(|s| Segment { shot: s.id.clone(), clip: 0, start: s.start, end: s.end, speed: 100.0, transition: None, zoom: 100.0, caption: None })
             .collect();
-        let sentences = vec![Sentence { start: 0.5, end: 3.0, text: "Welcome to our trip to the coast of Goa".into() }];
+        let sentences = vec![Sentence { start: 0.5, end: 3.0, text: "Welcome to our trip to the coast of Goa".into(), speaker: None }];
         let ctx = VideoContext {
             clips: vec![ClipContext {
                 id: "c1".into(),

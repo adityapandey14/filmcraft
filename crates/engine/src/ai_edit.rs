@@ -71,7 +71,7 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
             CMD,
             "AI Auto Edit…",
             &["Sequence", "AI Auto Edit"],
-            r#"{"style":"reels|shorts|podcast|podcast_clip|vlog|travel|riding|wedding|cinematic|music_video|sports|documentary|auto|mix like \"reels:60,travel:40\""="auto","provider":"builtin|apple|ollama|gemini|claude|openai|openai-compatible"?,"model":str?,"notes":str? (your own instructions),"title":str? (opening title),"aspect":"9:16|16:9|1:1|4:5|source"?,"items":[itemId]? (default: the selected project items, else the media of the selected clips, else every video in the project),"music":bool=true,"stickers":bool=true,"captions":bool? (default: the style's),"transcribe":bool=true (transcribe clips without a transcript first, when speech-to-text is available),"variation":n=0,"videoType":"short|vlog|travel_vlog|tutorial|review|unboxing|reaction|podcast|podcast_clips|gaming|listicle|challenge|documentary|music_video|live_highlights|with_me|behind_the_scenes|event_film|ride_vlog"? (the kind of video to post; sets the style, frame and length unless given),"uploadKit":bool? (default: true with a videoType; titles, description, tags, chapters, thumbnails, captions),"kitFolder":path?,"thumbnails":n=3,"wait":bool=false}"#,
+            r#"{"style":"reels|shorts|podcast|podcast_clip|vlog|travel|riding|wedding|cinematic|music_video|sports|documentary|auto|mix like \"reels:60,travel:40\""="auto","provider":"builtin|apple|ollama|gemini|claude|openai|openai-compatible"?,"model":str?,"notes":str? (your own instructions),"title":str? (opening title),"aspect":"9:16|16:9|1:1|4:5|source"?,"items":[itemId]? (default: the selected project items, else the media of the selected clips, else every video in the project),"music":bool=true,"stickers":bool=true,"captions":bool? (default: the style's),"transcribe":bool=true (transcribe clips without a transcript first, when speech-to-text is available),"variation":n=0,"videoType":"short|vlog|travel_vlog|tutorial|review|unboxing|reaction|podcast|podcast_clips|gaming|listicle|challenge|documentary|music_video|live_highlights|with_me|behind_the_scenes|event_film|film_scene|ride_vlog"? (the kind of video to post; sets the style, frame and length unless given),"uploadKit":bool? (default: true with a videoType; titles, description, tags, chapters, thumbnails, captions),"kitFolder":path?,"thumbnails":n=3,"wait":bool=false}"#,
             auto_edit,
             true,
         ),
@@ -671,6 +671,8 @@ struct Work {
     fps: f64,
     has_audio: bool,
     words: Vec<(f64, f64, String)>,
+    /// Who says each of `words`, when the transcript names its speakers.
+    speakers: Vec<Option<String>>,
     /// Find the beats of its sound (a music video cuts on them).
     beats: bool,
 }
@@ -689,12 +691,16 @@ fn start_analysis(s: &mut Session, i: usize, wait: bool) -> Result<()> {
             Some(r) => (r.start.seconds(), r.duration.seconds()),
             None => (0.0, m.info.duration.seconds()),
         };
-        let words = s
+        let (words, speakers): (Vec<(f64, f64, String)>, Vec<Option<String>>) = s
             .project
             .transcripts
             .get(&root)
             .map(|t| {
-                t.words.iter().map(|w| (w.start.seconds() - offset, w.end.seconds() - offset, w.text.clone())).filter(|w| w.1 > 0.0 && w.0 < seconds).collect()
+                t.words
+                    .iter()
+                    .map(|w| ((w.start.seconds() - offset, w.end.seconds() - offset, w.text.clone()), t.speaker_name(w)))
+                    .filter(|(w, _)| w.1 > 0.0 && w.0 < seconds)
+                    .unzip()
             })
             .unwrap_or_default();
         let name = s.project.item(*item).map(|it| it.name.clone()).unwrap_or_default();
@@ -709,6 +715,7 @@ fn start_analysis(s: &mut Session, i: usize, wait: bool) -> Result<()> {
                 fps: v.frame_rate.as_f64(),
                 has_audio: m.info.has_audio(),
                 words,
+                speakers,
                 beats: want_beats,
             },
             offset,
@@ -1019,6 +1026,47 @@ fn measure(rgba: &[u8], prev: Option<&[f32]>) -> (Sample, Vec<f32>) {
     (Sample { time: 0.0, motion: motion.min(1.0), brightness: sum / nf / 255.0, colorfulness: colorful.min(1.0) }, luma)
 }
 
+/// Average brightness below which a frame counts as black.
+const BLACK: f64 = 0.02;
+
+/// The black stretches of a clip in media seconds of the clip: the runs of black samples, their
+/// edges found to the frame.
+fn black_runs(w: &Work, offset: f64, scale: f32, samples: &[Sample], ok: &[bool]) -> Vec<(f64, f64)> {
+    let dark = |k: usize| ok.get(k).copied().unwrap_or(false) && samples[k].brightness < BLACK;
+    let frame_dark = |t: f64| {
+        w.src
+            .video_frame(filmcraft_media::FrameRequest { time: Tick::from_seconds_f64(t + offset), scale })
+            .is_ok_and(|f| measure(&f.to_rgba8(), None).0.brightness < BLACK)
+    };
+    let step = 1.0 / if w.fps > 1.0 { w.fps } else { 30.0 };
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < samples.len() {
+        if !dark(k) {
+            k += 1;
+            continue;
+        }
+        let first = k;
+        while k < samples.len() && dark(k) {
+            k += 1;
+        }
+        // back to the first black frame after the last bright sample
+        let mut start = if first == 0 { 0.0 } else { samples[first].time };
+        let lo = if first == 0 { 0.0 } else { samples[first - 1].time };
+        while start - step > lo + 1e-6 && frame_dark(start - step) {
+            start -= step;
+        }
+        // on to the first bright frame before the next bright sample
+        let mut end = if k == samples.len() { w.seconds } else { samples[k - 1].time + step };
+        let hi = if k == samples.len() { w.seconds } else { samples[k].time };
+        while end < hi - 1e-6 && frame_dark(end) {
+            end += step;
+        }
+        out.push((start.max(0.0), end.min(w.seconds)));
+    }
+    out
+}
+
 fn analyse_clip(
     w: &Work,
     offset: f64,
@@ -1033,6 +1081,8 @@ fn analyse_clip(
     let scale = (ANALYSIS_WIDTH / f64::from(w.width.max(1))).min(1.0) as f32;
     let mut det = SceneDetector::new();
     let mut samples = Vec::with_capacity(n);
+    // which samples decoded (one that didn't counts as still, not as black)
+    let mut ok: Vec<bool> = Vec::with_capacity(n);
     let mut prev: Option<Vec<f32>> = None;
     let mut decoded = 0usize;
     for k in 0..n {
@@ -1047,6 +1097,7 @@ fn analyse_clip(
                 let (mut s, luma) = measure(&rgba, prev.as_deref());
                 s.time = t;
                 samples.push(s);
+                ok.push(true);
                 prev = Some(luma);
                 decoded += 1;
             }
@@ -1054,6 +1105,7 @@ fn analyse_clip(
                 // keep the sample grid: a frame that doesn't decode counts as still
                 det.push_rgba(&[0, 0, 0, 255], 1, 1);
                 samples.push(Sample { time: t, ..Default::default() });
+                ok.push(false);
             }
         }
         *done += 1;
@@ -1085,7 +1137,12 @@ fn analyse_clip(
             pieces.push((b[0], b[1]));
         }
     }
-    let sentences = sentences_of(&w.words);
+    // black stretches (a fade, a lens cap, a gap between takes) belong to no shot
+    let black = black_runs(w, offset, scale, &samples, &ok);
+    for &(x, y) in &black {
+        pieces = pieces.into_iter().flat_map(|(a, b)| [(a, b.min(x)), (a.max(y), b)]).filter(|(a, b)| b - a > 0.05).collect();
+    }
+    let sentences = sentences_of(&w.words, &w.speakers);
     let mut shots = Vec::with_capacity(pieces.len());
     for (k, (a, b)) in pieces.iter().enumerate() {
         let inside: Vec<&Sample> = samples.iter().filter(|s| s.time >= *a && s.time < *b).collect();
@@ -1186,23 +1243,26 @@ fn loudness(src: &filmcraft_media::SharedSource, start: f64, seconds: f64) -> f6
     ((db + 50.0) / 40.0).clamp(0.0, 1.0)
 }
 
-/// Group words into sentences: at a full stop, a pause, or every 30 words.
-fn sentences_of(words: &[(f64, f64, String)]) -> Vec<Sentence> {
+/// Group words into sentences: at a full stop, a pause, a change of speaker, or every 30 words.
+/// `speakers` says who says each word (empty or shorter when the transcript names nobody).
+fn sentences_of(words: &[(f64, f64, String)], speakers: &[Option<String>]) -> Vec<Sentence> {
+    let who = |i: usize| speakers.get(i).cloned().flatten();
     let mut out = Vec::new();
-    let mut cur: Vec<&(f64, f64, String)> = Vec::new();
-    let flush = |cur: &mut Vec<&(f64, f64, String)>, out: &mut Vec<Sentence>| {
-        if let (Some(a), Some(b)) = (cur.first(), cur.last()) {
-            out.push(Sentence { start: a.0.max(0.0), end: b.1, text: cur.iter().map(|w| w.2.as_str()).collect::<Vec<_>>().join(" ") });
+    let mut cur: Vec<usize> = Vec::new();
+    let flush = |cur: &mut Vec<usize>, out: &mut Vec<Sentence>| {
+        if let (Some(&a), Some(&b)) = (cur.first(), cur.last()) {
+            let text = cur.iter().map(|&i| words[i].2.as_str()).collect::<Vec<_>>().join(" ");
+            out.push(Sentence { start: words[a].0.max(0.0), end: words[b].1, text, speaker: who(a) });
         }
         cur.clear();
     };
-    for w in words {
-        if let Some(last) = cur.last()
-            && w.0 - last.1 > 0.7
+    for (i, w) in words.iter().enumerate() {
+        if let Some(&last) = cur.last()
+            && (w.0 - words[last].1 > 0.7 || who(i) != who(last))
         {
             flush(&mut cur, &mut out);
         }
-        cur.push(w);
+        cur.push(i);
         if w.2.ends_with(['.', '?', '!']) || cur.len() >= 30 {
             flush(&mut cur, &mut out);
         }

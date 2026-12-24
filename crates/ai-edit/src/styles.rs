@@ -159,6 +159,11 @@ pub struct StyleParams {
     /// Words that mark the line to open on ("result", "verdict"): a line with one is the hook.
     #[serde(default)]
     pub hook_words: Vec<String>,
+    /// A scripted scene shot in several takes: the dialogue is cut back and forth in speaking
+    /// order, with no speed changes or effects. Without it the planner still does so when the
+    /// transcripts show two or more people, each talking in their own takes.
+    #[serde(default)]
+    pub dialogue: bool,
 }
 
 /// One preset.
@@ -218,6 +223,7 @@ pub fn presets() -> Vec<StylePreset> {
                 one_moment: false,
                 keep_song: false,
                 hook_words: Vec::new(),
+                dialogue: false,
             },
         },
         StylePreset {
@@ -259,6 +265,7 @@ pub fn presets() -> Vec<StylePreset> {
                 one_moment: false,
                 keep_song: false,
                 hook_words: Vec::new(),
+                dialogue: false,
             },
         },
         StylePreset {
@@ -300,6 +307,7 @@ pub fn presets() -> Vec<StylePreset> {
                 one_moment: false,
                 keep_song: false,
                 hook_words: Vec::new(),
+                dialogue: false,
             },
         },
         StylePreset {
@@ -341,6 +349,7 @@ pub fn presets() -> Vec<StylePreset> {
                 one_moment: false,
                 keep_song: false,
                 hook_words: Vec::new(),
+                dialogue: false,
             },
         },
         StylePreset {
@@ -382,6 +391,7 @@ pub fn presets() -> Vec<StylePreset> {
                 one_moment: false,
                 keep_song: false,
                 hook_words: Vec::new(),
+                dialogue: false,
             },
         },
         StylePreset {
@@ -442,6 +452,7 @@ pub fn presets() -> Vec<StylePreset> {
                 one_moment: false,
                 keep_song: false,
                 hook_words: Vec::new(),
+                dialogue: false,
             },
         },
         StylePreset {
@@ -483,6 +494,7 @@ pub fn presets() -> Vec<StylePreset> {
                 one_moment: false,
                 keep_song: false,
                 hook_words: Vec::new(),
+                dialogue: false,
             },
         },
         StylePreset {
@@ -526,6 +538,7 @@ pub fn presets() -> Vec<StylePreset> {
                 one_moment: false,
                 keep_song: false,
                 hook_words: Vec::new(),
+                dialogue: false,
             },
         },
         StylePreset {
@@ -567,6 +580,7 @@ pub fn presets() -> Vec<StylePreset> {
                 one_moment: false,
                 keep_song: false,
                 hook_words: Vec::new(),
+                dialogue: false,
             },
         },
         StylePreset {
@@ -608,6 +622,7 @@ pub fn presets() -> Vec<StylePreset> {
                 one_moment: false,
                 keep_song: false,
                 hook_words: Vec::new(),
+                dialogue: false,
             },
         },
         StylePreset {
@@ -649,6 +664,7 @@ pub fn presets() -> Vec<StylePreset> {
                 one_moment: false,
                 keep_song: false,
                 hook_words: Vec::new(),
+                dialogue: false,
             },
         },
         StylePreset {
@@ -690,6 +706,7 @@ pub fn presets() -> Vec<StylePreset> {
                 one_moment: false,
                 keep_song: false,
                 hook_words: Vec::new(),
+                dialogue: false,
             },
         },
     ]
@@ -856,6 +873,7 @@ pub fn mix(weights: &[StyleWeight]) -> Option<StyleParams> {
         one_moment: vote(&|p| p.one_moment),
         keep_song: vote(&|p| p.keep_song),
         hook_words: Vec::new(),
+        dialogue: vote(&|p| p.dialogue),
     })
 }
 

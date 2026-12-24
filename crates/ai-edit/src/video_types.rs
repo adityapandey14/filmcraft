@@ -45,6 +45,8 @@ pub struct VideoType {
     pub replays: bool,
     /// Words that mark the line to open on (the result of a tutorial, the reveal of an unboxing).
     pub hook_words: &'static [&'static str],
+    /// A scripted scene in several takes: dialogue cut back and forth in speaking order.
+    pub dialogue: bool,
     /// Title patterns for the built-in drafts; `{topic}` is the subject.
     pub titles: &'static [&'static str],
     /// Words that suit this type's tags.
@@ -85,6 +87,12 @@ impl VideoType {
             p.chronological = p.chronological.max(0.6);
         }
         p.hook_words = self.hook_words.iter().map(|w| (*w).to_string()).collect();
+        p.dialogue = self.dialogue;
+        if self.dialogue {
+            // a scene keeps its own sound and pictures: no added music, stickers, speed changes or punch-ins
+            p.music_coverage = 0.0;
+            (p.slow_rate, p.fast_rate, p.zoom_rate, p.sticker_rate) = (0.0, 0.0, 0.0, 0.0);
+        }
     }
 
     /// The mixed style with this type's frame shape, length and captions.
@@ -120,6 +128,7 @@ pub fn video_types() -> Vec<VideoType> {
             keep_song: false,
             replays: false,
             hook_words: &[],
+            dialogue: false,
             titles: &["Wait for the end: {topic}", "{topic} in 60 seconds", "This surprised me: {topic}"],
             tags: &["shorts", "short video", "viral"],
             thumbnail: "A clear face or the key moment, vertical; Shorts use a frame of the video",
@@ -143,6 +152,7 @@ pub fn video_types() -> Vec<VideoType> {
             keep_song: false,
             replays: false,
             hook_words: &[],
+            dialogue: false,
             titles: &["A day in my life: {topic}", "{topic} | vlog", "{topic}: what really happened"],
             tags: &["vlog", "day in my life", "daily vlog", "lifestyle"],
             thumbnail: "Your face with a clear emotion next to the day's most interesting place or thing",
@@ -166,6 +176,7 @@ pub fn video_types() -> Vec<VideoType> {
             keep_song: false,
             replays: false,
             hook_words: &[],
+            dialogue: false,
             titles: &["{topic} | travel vlog", "{topic}: what to see and do", "First time: {topic}", "{topic} | travel guide"],
             tags: &["travel vlog", "travel", "travel guide", "trip"],
             thumbnail: "The most striking landscape or landmark, bright and colourful, with you in it",
@@ -189,6 +200,7 @@ pub fn video_types() -> Vec<VideoType> {
             keep_song: false,
             replays: false,
             hook_words: &["result", "finished", "final"],
+            dialogue: false,
             titles: &["{topic}: step by step", "{topic} tutorial for beginners", "{topic}, the easy way", "{topic}: complete guide"],
             tags: &["tutorial", "how to", "step by step", "beginners guide"],
             thumbnail: "The finished result, big and clear, with a short promise like EASY or 5 MIN",
@@ -212,6 +224,7 @@ pub fn video_types() -> Vec<VideoType> {
             keep_song: false,
             replays: false,
             hook_words: &["verdict"],
+            dialogue: false,
             titles: &["{topic} review: worth it?", "I tried {topic} for a week", "{topic}: the honest truth", "Don't buy {topic} before watching this"],
             tags: &["review", "honest review", "worth it", "unboxing"],
             thumbnail: "The product held up close next to your reaction, with a one-word verdict",
@@ -235,6 +248,7 @@ pub fn video_types() -> Vec<VideoType> {
             keep_song: false,
             replays: false,
             hook_words: &["here it is", "wait for it", "reveal"],
+            dialogue: false,
             titles: &["Unboxing {topic}", "{topic} first look", "{topic}: what's in the box?"],
             tags: &["unboxing", "first look", "first impressions"],
             thumbnail: "The product half out of the box with a surprised face",
@@ -258,6 +272,7 @@ pub fn video_types() -> Vec<VideoType> {
             keep_song: false,
             replays: false,
             hook_words: &[],
+            dialogue: false,
             titles: &["Reacting to {topic}", "My honest reaction to {topic}", "{topic} - reaction"],
             tags: &["reaction", "commentary", "reacting"],
             thumbnail: "Your strongest reaction face, big, with the topic beside it",
@@ -281,6 +296,7 @@ pub fn video_types() -> Vec<VideoType> {
             keep_song: false,
             replays: false,
             hook_words: &[],
+            dialogue: false,
             titles: &["{topic} | podcast", "{topic}: the full conversation", "We need to talk about {topic}"],
             tags: &["podcast", "full episode", "interview", "conversation"],
             thumbnail: "The guest's face and yours with a short quote of the episode's strongest line",
@@ -304,6 +320,7 @@ pub fn video_types() -> Vec<VideoType> {
             keep_song: false,
             replays: false,
             hook_words: &[],
+            dialogue: false,
             titles: &["\"{topic}\"", "The truth about {topic}"],
             tags: &["podcast clips", "shorts", "podcast"],
             thumbnail: "The speaker mid-sentence with the quote as text",
@@ -327,6 +344,7 @@ pub fn video_types() -> Vec<VideoType> {
             keep_song: false,
             replays: true,
             hook_words: &[],
+            dialogue: false,
             titles: &["{topic} highlights", "My best {topic} moments", "{topic}: the best plays"],
             tags: &["gaming", "highlights", "gameplay", "funny moments"],
             thumbnail: "The most dramatic game moment with your reaction in a corner",
@@ -350,6 +368,7 @@ pub fn video_types() -> Vec<VideoType> {
             keep_song: false,
             replays: false,
             hook_words: &["surprise", "by the end"],
+            dialogue: false,
             titles: &["{topic}, ranked", "{topic} you need to know", "{topic}: from worst to best"],
             tags: &["top 10", "list", "ranking", "best"],
             thumbnail: "The best item big with a number on it",
@@ -373,6 +392,7 @@ pub fn video_types() -> Vec<VideoType> {
             keep_song: false,
             replays: false,
             hook_words: &["challenge", "if i fail"],
+            dialogue: false,
             titles: &["I tried the {topic} challenge", "{topic} challenge", "Can I do it? {topic}"],
             tags: &["challenge", "24 hours", "experiment"],
             thumbnail: "The challenge in one picture with high stakes, faces showing emotion",
@@ -396,6 +416,7 @@ pub fn video_types() -> Vec<VideoType> {
             keep_song: false,
             replays: false,
             hook_words: &[],
+            dialogue: false,
             titles: &["The story of {topic}", "Why {topic} matters", "{topic}: explained"],
             tags: &["documentary", "video essay", "explained", "story"],
             thumbnail: "One striking, cinematic image with a short intriguing text",
@@ -419,6 +440,7 @@ pub fn video_types() -> Vec<VideoType> {
             keep_song: true,
             replays: false,
             hook_words: &[],
+            dialogue: false,
             titles: &["{topic} (Official Music Video)", "{topic} - music video"],
             tags: &["music video", "music", "song"],
             thumbnail: "The artist in the video's look, clean, with the song name",
@@ -442,6 +464,7 @@ pub fn video_types() -> Vec<VideoType> {
             keep_song: false,
             replays: true,
             hook_words: &[],
+            dialogue: false,
             titles: &["{topic} stream highlights", "Best of {topic} live", "{topic}: the stream that went wrong"],
             tags: &["stream highlights", "livestream", "best moments"],
             thumbnail: "The biggest reaction of the stream",
@@ -465,6 +488,7 @@ pub fn video_types() -> Vec<VideoType> {
             keep_song: false,
             replays: false,
             hook_words: &[],
+            dialogue: false,
             titles: &["{topic} with me", "Calm {topic} with me", "{topic} with me (real time)"],
             tags: &["with me", "relaxing", "ambient", "real time"],
             thumbnail: "A cosy, calm, well-lit scene of the activity",
@@ -488,6 +512,7 @@ pub fn video_types() -> Vec<VideoType> {
             keep_song: false,
             replays: false,
             hook_words: &["finished", "final"],
+            dialogue: false,
             titles: &["Behind the scenes: {topic}", "How we made {topic}", "Making {topic}"],
             tags: &["behind the scenes", "making of", "bts"],
             thumbnail: "The set or workspace with the finished thing",
@@ -511,9 +536,34 @@ pub fn video_types() -> Vec<VideoType> {
             keep_song: false,
             replays: false,
             hook_words: &[],
+            dialogue: false,
             titles: &["{topic} | wedding film", "{topic} - highlights", "{topic}: our day"],
             tags: &["wedding film", "wedding highlights", "event"],
             thumbnail: "The couple or the main moment, warm and cinematic",
+        },
+        VideoType {
+            id: "film_scene",
+            name: "Film scene / short film",
+            description: "A scripted scene shot in several takes: the establishing shots, then the dialogue cut back and forth in speaking order with the reactions between lines",
+            style: "cinematic:80,documentary:20",
+            aspect: Aspect::Wide,
+            target_seconds: 300.0,
+            hook_seconds: 10.0,
+            guidance: "This is a scripted film scene covered by several takes or camera angles. Open on the establishing shots, then cut the dialogue back and forth between the people in the order they speak, one line each, with reaction shots and cutaways between lines. Keep every line whole and the performances at normal speed, use plain cuts inside the dialogue, no effects, stickers or punch-ins.",
+            chapters: false,
+            end_screen: false,
+            captions: true,
+            keep_speech: true,
+            teaser_seconds: 0.0,
+            one_moment: false,
+            steady: false,
+            keep_song: false,
+            replays: false,
+            hook_words: &[],
+            dialogue: true,
+            titles: &["{topic} | short film", "{topic}: a scene", "{topic} (short film)"],
+            tags: &["short film", "film scene", "cinematic", "drama"],
+            thumbnail: "A close-up of a face at the scene's turning point",
         },
         VideoType {
             id: "ride_vlog",
@@ -534,6 +584,7 @@ pub fn video_types() -> Vec<VideoType> {
             keep_song: false,
             replays: false,
             hook_words: &[],
+            dialogue: false,
             titles: &["{topic} ride", "Riding to {topic}", "{topic} | moto vlog"],
             tags: &["moto vlog", "ride", "motorcycle", "road trip"],
             thumbnail: "The bike on the most scenic road",
@@ -572,6 +623,9 @@ pub fn find(id: &str) -> Option<VideoType> {
         ("marriage", "event_film"),
         ("riding", "ride_vlog"),
         ("motovlog", "ride_vlog"),
+        ("scene", "film_scene"),
+        ("shortfilm", "film_scene"),
+        ("film", "film_scene"),
     ];
     let norm = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
     let key = aliases.iter().find(|(a, _)| *a == key).map(|(_, to)| norm(to)).unwrap_or(key);

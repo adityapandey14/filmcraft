@@ -45,6 +45,9 @@ pub struct Sentence {
     pub start: f64,
     pub end: f64,
     pub text: String,
+    /// Who says it, when the transcript names its speakers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
 }
 
 /// One clip of footage (a media item of the project).

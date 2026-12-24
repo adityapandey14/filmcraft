@@ -71,11 +71,15 @@ fn shot_score(s: &Shot, style: &StyleParams) -> f64 {
 /// little air around them; they may cross picture changes.
 fn passages(sentences: &[Sentence], clip_seconds: f64, max: f64) -> Vec<(f64, f64, String)> {
     let mut out: Vec<(f64, f64, String)> = Vec::new();
+    let mut voices: Vec<Option<String>> = Vec::new();
     for s in sentences {
         let (a, b) = (s.start.max(0.0), s.end.min(clip_seconds.max(s.end)));
+        // one person's lines join; another person's line starts a passage of its own
+        let same_voice = out.len() == voices.len() && voices.last().is_some_and(|v| *v == s.speaker);
         if let Some(last) = out.last_mut()
             && a - last.1 < 0.6
             && b - last.0 <= max
+            && same_voice
         {
             last.1 = b;
             last.2.push(' ');
@@ -83,6 +87,7 @@ fn passages(sentences: &[Sentence], clip_seconds: f64, max: f64) -> Vec<(f64, f6
             continue;
         }
         out.push((a, b, s.text.trim().to_string()));
+        voices.push(s.speaker.clone());
     }
     let limit = if clip_seconds > 0.0 { clip_seconds } else { f64::INFINITY };
     let n = out.len();
@@ -522,6 +527,224 @@ fn song_plan(ctx: &VideoContext, style: &StyleParams, song: usize, rng: &mut Rng
     plan
 }
 
+/// What a clip is in a scripted scene shot in several takes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Role {
+    /// Footage nobody speaks in, before the first take with lines: the establishing shots.
+    Opening,
+    /// A take of one person speaking: the voice's number, in order of first appearance.
+    Voice(usize),
+    /// Several people or nobody, between the dialogue takes: reactions and cutaways.
+    Cutaway,
+    /// Footage nobody speaks in, after the last take with lines.
+    Closing,
+}
+
+/// Seconds of establishing shots before the dialogue, and of closing shots after it.
+const SCENE_BOOKEND_SECONDS: f64 = 10.0;
+
+/// The role of each clip when the footage is the coverage of one dialogue scene: two or more
+/// people, each speaking in takes of their own (a close-up of each, as a scene is usually shot).
+/// The transcripts' speaker names tell the people apart; with [`StyleParams::dialogue`] set and
+/// no names, each take with lines counts as a person. `None` when the footage isn't such a scene.
+fn scene_roles(ctx: &VideoContext, style: &StyleParams) -> Option<Vec<Role>> {
+    if !style.keep_speech || style.keep_song {
+        return None;
+    }
+    // the person who says most of each clip's lines (75 % of its speech), if any
+    let main_voice = |c: &ClipContext| -> Option<Option<String>> {
+        if c.sentences.is_empty() {
+            return None;
+        }
+        let mut tally: Vec<(Option<String>, f64)> = Vec::new();
+        for x in &c.sentences {
+            let d = (x.end - x.start).max(0.05);
+            match tally.iter_mut().find(|(v, _)| *v == x.speaker) {
+                Some(t) => t.1 += d,
+                None => tally.push((x.speaker.clone(), d)),
+            }
+        }
+        let total: f64 = tally.iter().map(|t| t.1).sum();
+        tally.sort_by(|a, b| b.1.total_cmp(&a.1));
+        Some(tally.first().filter(|t| t.1 >= total * 0.75).and_then(|t| t.0.clone()))
+    };
+    let voices: Vec<Option<Option<String>>> = ctx.clips.iter().map(main_voice).collect();
+    let mut names: Vec<String> = Vec::new();
+    for n in voices.iter().flatten().flatten() {
+        if !names.contains(n) {
+            names.push(n.clone());
+        }
+    }
+    let mut roles: Vec<Option<Role>> = vec![None; ctx.clips.len()];
+    if names.len() >= 2 {
+        // found by itself only when it looks like dialogue: short lines in short takes (two vloggers'
+        // talks to the camera are not a conversation)
+        if !style.dialogue {
+            let takes: Vec<&ClipContext> = ctx.clips.iter().zip(&voices).filter(|(_, v)| matches!(v, Some(Some(_)))).map(|(c, _)| c).collect();
+            let lines: Vec<&Sentence> = takes.iter().flat_map(|c| c.sentences.iter()).collect();
+            let mean = lines.iter().map(|x| x.end - x.start).sum::<f64>() / lines.len().max(1) as f64;
+            if mean > 2.5 || takes.iter().any(|c| c.seconds > 45.0 || c.sentences.len() > 10) {
+                return None;
+            }
+        }
+        for (k, v) in voices.iter().enumerate() {
+            roles[k] = match v {
+                Some(Some(n)) => names.iter().position(|x| x == n).map(Role::Voice),
+                Some(None) => Some(Role::Cutaway),
+                None => None,
+            };
+        }
+    } else if style.dialogue {
+        let mut next = 0;
+        for (k, v) in voices.iter().enumerate() {
+            if v.is_some() {
+                roles[k] = Some(Role::Voice(next));
+                next += 1;
+            }
+        }
+        if next < 2 {
+            return None;
+        }
+    } else {
+        return None;
+    }
+    let first = roles.iter().position(|r| matches!(r, Some(Role::Voice(_))))?;
+    let last = roles.iter().rposition(|r| matches!(r, Some(Role::Voice(_))))?;
+    Some(
+        roles
+            .into_iter()
+            .enumerate()
+            .map(|(k, r)| {
+                r.unwrap_or(if k < first {
+                    Role::Opening
+                } else if k > last {
+                    Role::Closing
+                } else {
+                    Role::Cutaway
+                })
+            })
+            .collect(),
+    )
+}
+
+fn clip_of(pieces: &[Piece], u: &[usize]) -> usize {
+    u.first().map(|&i| pieces[i].clip).unwrap_or(0)
+}
+
+/// The units of a dialogue scene in playing order: the establishing shots, then the lines of the
+/// people taking turns (each line with the silent rest of its take that follows it, a reaction or
+/// a held beat), the cutaways spread between the lines after the first exchange, then the closing
+/// shots. Only `chosen` units play. Returns the order and the units of the dialogue part.
+fn scene_order(roles: &[Role], pieces: &[Piece], units: &[Vec<usize>], chosen: &[usize]) -> (Vec<usize>, Vec<usize>) {
+    let mut sorted = chosen.to_vec();
+    sorted.sort_by(|a, b| first_of(pieces, &units[*a]).partial_cmp(&first_of(pieces, &units[*b])).unwrap_or(std::cmp::Ordering::Equal));
+    let role = |u: usize| roles.get(clip_of(pieces, &units[u])).copied().unwrap_or(Role::Cutaway);
+    // establishing and closing shots: an even share of a few seconds per clip, the end of each
+    // opening clip (it leads into the scene) and the start of each closing one
+    let bookend = |want: Role, from_end: bool| -> Vec<usize> {
+        let clips: Vec<usize> = {
+            let mut c: Vec<usize> = sorted.iter().filter(|u| role(**u) == want).map(|u| clip_of(pieces, &units[*u])).collect();
+            c.dedup();
+            c
+        };
+        let share = SCENE_BOOKEND_SECONDS / clips.len().max(1) as f64;
+        let mut out = Vec::new();
+        for c in clips {
+            let mut of: Vec<usize> = sorted.iter().copied().filter(|u| role(*u) == want && clip_of(pieces, &units[*u]) == c).collect();
+            if from_end {
+                of.reverse();
+            }
+            let mut secs = 0.0;
+            let mut keep = Vec::new();
+            for u in of {
+                if !keep.is_empty() && secs + unit_len(pieces, &units[u]) > share {
+                    break;
+                }
+                secs += unit_len(pieces, &units[u]);
+                keep.push(u);
+            }
+            if from_end {
+                keep.reverse();
+            }
+            out.extend(keep);
+        }
+        out
+    };
+    let opening = bookend(Role::Opening, true);
+    let closing = bookend(Role::Closing, false);
+    // each person's lines in the order of their takes, a line with its take's silent rest after it
+    let voices = roles.iter().filter_map(|r| if let Role::Voice(v) = r { Some(*v + 1) } else { None }).max().unwrap_or(0);
+    let mut lines: Vec<Vec<Vec<usize>>> = vec![Vec::new(); voices];
+    for &u in &sorted {
+        if let Role::Voice(v) = role(u) {
+            let same_take = lines[v].last().and_then(|g| g.last()).is_some_and(|l| clip_of(pieces, &units[*l]) == clip_of(pieces, &units[u]));
+            if spoken(pieces, &units[u]) || !same_take {
+                lines[v].push(vec![u]);
+            } else if let Some(g) = lines[v].last_mut() {
+                g.push(u);
+            }
+        }
+    }
+    // turns: one line each, round the people in order; whoever has lines left goes on
+    let mut turns: Vec<Vec<usize>> = Vec::new();
+    let mut next = vec![0usize; voices];
+    loop {
+        let before = turns.len();
+        for v in 0..voices {
+            if let Some(g) = lines[v].get(next[v]) {
+                turns.push(g.clone());
+                next[v] += 1;
+            }
+        }
+        if turns.len() == before {
+            break;
+        }
+    }
+    let cutaways: Vec<usize> = sorted.iter().copied().filter(|u| role(*u) == Role::Cutaway).collect();
+    let mut dialogue: Vec<usize> = Vec::new();
+    let skip = turns.len().min(2);
+    let rest = turns.len() - skip;
+    let n = cutaways.len();
+    let mut placed = 0;
+    for (k, g) in turns.iter().enumerate() {
+        dialogue.extend(g);
+        // after turn k: the cutaways whose even share of the later gaps falls here
+        while placed < n {
+            let after = if rest == 0 { turns.len() } else { skip + ((placed + 1) * rest).div_ceil(n + 1) };
+            if after.clamp(1, turns.len()) != k + 1 {
+                break;
+            }
+            dialogue.push(cutaways[placed]);
+            placed += 1;
+        }
+    }
+    dialogue.extend(&cutaways[placed..]);
+    let mut order = opening;
+    order.extend(&dialogue);
+    order.extend(closing);
+    (order, dialogue)
+}
+
+/// The run of consecutive units of `seq` within `target` seconds that scores highest.
+fn best_run(pieces: &[Piece], units: &[Vec<usize>], seq: &[usize], target: f64) -> Vec<usize> {
+    let mut best: (f64, usize, usize) = (f64::MIN, 0, 0);
+    for a in 0..seq.len() {
+        let (mut secs, mut value) = (0.0, 0.0);
+        for b in a..seq.len() {
+            let l = unit_len(pieces, &units[seq[b]]);
+            if b > a && secs + l > target {
+                break;
+            }
+            secs += l;
+            value += pieces[units[seq[b]][0]].score * l;
+            if value > best.0 {
+                best = (value, a, b + 1);
+            }
+        }
+    }
+    seq[best.1..best.2].to_vec()
+}
+
 /// Make a plan. `variation` changes the random choices (0 is the default plan); `title` is text
 /// for the opening hook.
 pub fn plan(ctx: &VideoContext, style: &StyleParams, variation: u64, title: Option<&str>) -> EditPlan {
@@ -545,15 +768,39 @@ pub fn plan(ctx: &VideoContext, style: &StyleParams, variation: u64, title: Opti
         units[p.unit].push(i);
     }
     units.retain(|u| !u.is_empty());
-    let mut chosen_units = if style.one_moment && units.iter().any(|u| spoken(&pieces, u)) {
+    // the coverage of one dialogue scene plays in speaking order, whatever the style's order
+    let roles = scene_roles(ctx, style);
+    let mut dialogue: Vec<usize> = Vec::new();
+    let mut chosen_units = if let Some(roles) = &roles {
+        let all: Vec<usize> = (0..units.len()).collect();
+        if style.one_moment {
+            let (_, lines) = scene_order(roles, &pieces, &units, &all);
+            dialogue = best_run(&pieces, &units, &lines, (target - style.teaser_seconds).max(3.0));
+            dialogue.clone()
+        } else {
+            let mut chosen = strongest_units(&pieces, &units, target);
+            // every line of the scene, whatever the length
+            for u in all {
+                let take = roles.get(clip_of(&pieces, &units[u])).is_some_and(|r| matches!(r, Role::Voice(_)));
+                if take && spoken(&pieces, &units[u]) && !chosen.contains(&u) {
+                    chosen.push(u);
+                }
+            }
+            let (order, lines) = scene_order(roles, &pieces, &units, &chosen);
+            dialogue = lines;
+            order
+        }
+    } else if style.one_moment && units.iter().any(|u| spoken(&pieces, u)) {
         // the opening line is played again inside the moment: leave room for it
         best_moment(&pieces, &units, (target - style.teaser_seconds).max(3.0))
     } else {
         strongest_units(&pieces, &units, target)
     };
     // order: recorded order for story-led styles, strongest first for the others
-    let chrono = style.chronological >= 0.5 || style.one_moment;
-    if chrono {
+    let chrono = style.chronological >= 0.5 || style.one_moment || roles.is_some();
+    if roles.is_some() {
+        // already in the scene's order
+    } else if chrono {
         chosen_units.sort_by(|a, b| first_of(&pieces, &units[*a]).partial_cmp(&first_of(&pieces, &units[*b])).unwrap_or(std::cmp::Ordering::Equal));
         if style.keep_speech {
             chosen_units = interleave_broll(ctx, &pieces, &units, chosen_units);
@@ -568,7 +815,7 @@ pub fn plan(ctx: &VideoContext, style: &StyleParams, variation: u64, title: Opti
     }
     if style.teaser_seconds > 0.0 && chosen_units.len() > 2 {
         chosen_units = cold_open(&mut pieces, &mut units, chosen_units, style.teaser_seconds);
-    } else if style.hook_first && chrono && !style.one_moment && chosen_units.len() > 2 {
+    } else if style.hook_first && chrono && !style.one_moment && roles.is_none() && chosen_units.len() > 2 {
         // open on the strongest unit: talk only when the edit is led by talk (a travel film with
         // a few spoken tips still opens on its pictures)
         let total: f64 = chosen_units.iter().map(|u| unit_len(&pieces, &units[*u])).sum();
@@ -606,9 +853,13 @@ pub fn plan(ctx: &VideoContext, style: &StyleParams, variation: u64, title: Opti
             segments.push(Segment { shot: p.shot.clone(), clip: p.clip, start: p.start, end: p.end, speed: 100.0, transition: None, zoom, caption: None });
             continue;
         }
-        let p = &mut pieces[i];
         let mut speed = 100.0;
-        if p.speech.is_none() {
+        // inside a dialogue scene: plain cuts, the performances at their own speed and framing
+        let in_scene = dialogue.contains(&pieces[i].unit);
+        let plain = in_scene && k > 0 && dialogue.contains(&pieces[chosen[k - 1]].unit);
+        let p = &mut pieces[i];
+        let still = in_scene || style.dialogue;
+        if p.speech.is_none() && !still {
             let r = rng.unit();
             if r < style.slow_rate && (p.motion >= 0.25 || p.loud >= 0.6) {
                 speed = style.slow_speed;
@@ -620,8 +871,11 @@ pub fn plan(ctx: &VideoContext, style: &StyleParams, variation: u64, title: Opti
             }
         }
         let transition = if k > 0 && rng.unit() < style.transition_rate { pick_transition(&mut rng) } else { None };
+        let transition = if plain { None } else { transition };
         // speech-led styles alternate punch-ins, so cuts between sentences don't jump
-        let zoom = if style.keep_speech && p.speech.is_some() {
+        let zoom = if still {
+            100.0
+        } else if style.keep_speech && p.speech.is_some() {
             zoomed_last = !zoomed_last && rng.unit() < style.zoom_rate * 1.6;
             if zoomed_last { style.zoom_scale } else { 100.0 }
         } else if rng.unit() < style.zoom_rate {
@@ -829,7 +1083,12 @@ mod tests {
                 .collect();
             let sentences = if speech {
                 (0..12)
-                    .map(|k| Sentence { start: k as f64 * 2.5, end: k as f64 * 2.5 + 1.8, text: format!("sentence {k} that was really funny haha") })
+                    .map(|k| Sentence {
+                        start: k as f64 * 2.5,
+                        end: k as f64 * 2.5 + 1.8,
+                        text: format!("sentence {k} that was really funny haha"),
+                        speaker: None,
+                    })
                     .collect()
             } else {
                 Vec::new()
@@ -937,7 +1196,7 @@ mod tests {
             .collect();
         // line 8 is the one with a reaction in it
         let text = |k: usize| if k == 8 { "no way, that is huge!".to_string() } else { format!("line {k} about the market") };
-        let sentences = (0..12).map(|k| Sentence { start: 0.5 + k as f64 * 5.0, end: 3.5 + k as f64 * 5.0, text: text(k) }).collect();
+        let sentences = (0..12).map(|k| Sentence { start: 0.5 + k as f64 * 5.0, end: 3.5 + k as f64 * 5.0, text: text(k), speaker: None }).collect();
         let broll_shots = (0..8)
             .map(|s| Shot {
                 id: format!("c2s{}", s + 1),
@@ -966,6 +1225,155 @@ mod tests {
             clips: vec![clip("c1", "talk.mov", 60.0, talk_shots, sentences), clip("c2", "street.mov", 32.0, broll_shots, Vec::new())],
             ..Default::default()
         }
+    }
+
+    /// The coverage of one dialogue scene, as it comes off the cameras: a wide establishing shot,
+    /// a close-up take of each person saying their lines in order, a cutaway take of two people
+    /// reacting, and a closing shot. `names` gives the speakers their names.
+    fn scene(names: bool) -> VideoContext {
+        let shot = |clip: usize, k: usize, a: f64, b: f64, speech: f64| Shot {
+            id: format!("c{}s{}", clip + 1, k + 1),
+            clip,
+            start: a,
+            end: b,
+            motion: 0.2,
+            brightness: 0.5,
+            colorfulness: 0.4,
+            speech_ratio: speech,
+            ..Default::default()
+        };
+        let who = |n: &str| names.then(|| n.to_string());
+        let line = |a: f64, text: &str, n: &str| Sentence { start: a, end: a + 1.2, text: text.into(), speaker: who(n) };
+        let clip = |k: usize, name: &str, seconds: f64, sentences: Vec<Sentence>| ClipContext {
+            id: format!("c{}", k + 1),
+            name: name.into(),
+            seconds,
+            width: 1920,
+            height: 800,
+            fps: 24.0,
+            has_audio: true,
+            shots: (0..(seconds / 4.0).ceil() as usize)
+                .map(|s| shot(k, s, s as f64 * 4.0, (s as f64 * 4.0 + 4.0).min(seconds), if sentences.is_empty() { 0.0 } else { 0.3 }))
+                .collect(),
+            sentences,
+            beats: Vec::new(),
+        };
+        VideoContext {
+            clips: vec![
+                clip(0, "A001_WS_arrival.mov", 20.0, Vec::new()),
+                clip(
+                    1,
+                    "B001_CU_ana.mov",
+                    12.0,
+                    vec![line(0.5, "You broke my heart.", "Ana"), line(4.0, "You forgot me.", "Ana"), line(7.5, "I should go.", "Ana")],
+                ),
+                clip(2, "C001_CU_tom.mov", 12.0, vec![line(0.5, "I know.", "Tom"), line(4.0, "I know.", "Tom"), line(7.5, "I'm sorry.", "Tom")]),
+                clip(3, "E001_INS_room.mov", 10.0, vec![line(1.0, "No!", "Max"), line(7.0, "Good one.", "Kim")]),
+                clip(4, "D001_WS_leaving.mov", 8.0, Vec::new()),
+            ],
+            ..Default::default()
+        }
+    }
+
+    /// The lines in the order the plan plays them (the first time each plays).
+    fn spoken_order(ctx: &VideoContext, p: &EditPlan) -> Vec<String> {
+        let mut seen: Vec<(usize, usize)> = Vec::new();
+        let mut out: Vec<String> = Vec::new();
+        for seg in &p.segments {
+            for (k, x) in ctx.clips[seg.clip].sentences.iter().enumerate() {
+                if x.start < seg.end && x.end > seg.start && !seen.contains(&(seg.clip, k)) {
+                    seen.push((seg.clip, k));
+                    out.push(format!("{}:{}", seg.clip, x.text));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_dialogue_scene_cuts_back_and_forth_in_speaking_order() {
+        let ctx = scene(true);
+        for id in ["film_scene", "documentary", "vlog", "event_film"] {
+            let mut p = plan(&ctx, &typed(id), 0, None);
+            // a type that opens cold replays a moment first; the scene itself starts on its establishing shot
+            if typed(id).teaser_seconds > 0.0 {
+                let start = p.segments.iter().position(|s| s.clip == 0).unwrap_or(0);
+                assert!(start > 0, "{id}: no cold open");
+                p.segments.drain(..start);
+            }
+            let lines: Vec<String> = spoken_order(&ctx, &p).into_iter().filter(|l| !l.starts_with('3')).collect();
+            assert_eq!(lines, ["1:You broke my heart.", "2:I know.", "1:You forgot me.", "2:I know.", "1:I should go.", "2:I'm sorry."], "{id}");
+            // the establishing shot opens the scene, the closing shot ends it
+            let clips: Vec<usize> = p.segments.iter().map(|s| s.clip).collect();
+            let first_line = clips.iter().position(|c| *c == 1 || *c == 2).unwrap_or(0);
+            assert!(clips[..first_line].iter().all(|c| *c == 0), "{id}: {clips:?}");
+            assert_eq!(clips.last(), Some(&4), "{id}: {clips:?}");
+            // reactions come between the lines, not before the first exchange
+            let cut = clips.iter().position(|c| *c == 3).unwrap_or(usize::MAX);
+            let second_reply = clips.iter().enumerate().filter(|(_, c)| **c == 2).map(|(k, _)| k).nth(1).unwrap_or(0);
+            assert!(cut > second_reply, "{id}: {clips:?}");
+            // inside the dialogue: plain cuts, no speed changes, no punch-ins
+            for w in p.segments.windows(2) {
+                if [1, 2, 3].contains(&w[0].clip) && [1, 2, 3].contains(&w[1].clip) {
+                    assert!(w[1].transition.is_none(), "{id}: {:?}", w[1]);
+                }
+            }
+            for seg in p.segments.iter().filter(|s| [1, 2, 3].contains(&s.clip)) {
+                assert_eq!((seg.speed, seg.zoom), (100.0, 100.0), "{id}: {seg:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_film_scene_keeps_its_own_sound_and_pictures() {
+        let ctx = scene(true);
+        let p = plan(&ctx, &typed("film_scene"), 0, None);
+        assert!(p.music.is_empty() && p.stickers.is_empty());
+        assert!(p.segments.iter().all(|s| s.speed == 100.0 && s.zoom == 100.0), "{:?}", p.segments);
+    }
+
+    #[test]
+    fn a_film_scene_without_speaker_names_takes_turns_by_take() {
+        let ctx = scene(false);
+        let lines: Vec<String> = spoken_order(&ctx, &plan(&ctx, &typed("film_scene"), 0, None)).into_iter().filter(|l| !l.starts_with('3')).collect();
+        assert_eq!(&lines[..4], ["1:You broke my heart.", "2:I know.", "1:You forgot me.", "2:I know."]);
+        // other types don't guess a scene from takes nobody is named in
+        let ctx = scene(false);
+        let doc = spoken_order(&ctx, &plan(&ctx, &typed("documentary"), 0, None));
+        assert_eq!(&doc[..2], ["1:You broke my heart.", "1:You forgot me."]);
+    }
+
+    #[test]
+    fn a_short_of_a_dialogue_scene_is_one_run_of_the_exchange() {
+        let ctx = scene(true);
+        let p = plan(&ctx, &typed("short"), 0, None);
+        let lines = spoken_order(&ctx, &p);
+        let takes: Vec<char> = lines.iter().filter_map(|l| l.chars().next()).filter(|c| *c == '1' || *c == '2').collect();
+        assert!(takes.contains(&'1') && takes.contains(&'2'), "{lines:?}");
+        assert!(p.edit_seconds() <= typed("short").target_seconds + 1e-6);
+    }
+
+    #[test]
+    fn two_people_talking_at_length_in_their_own_clips_are_not_a_scene() {
+        // two vloggers, each with a long talk to the camera: their talks stay whole, one after the other
+        let mut ctx = talk_and_broll();
+        let mut second = ctx.clips[0].clone();
+        second.id = "c3".into();
+        second.name = "talk2.mov".into();
+        for s in &mut second.shots {
+            s.clip = 2;
+            s.id = s.id.replace("c1", "c3");
+        }
+        for (k, x) in ctx.clips[0].sentences.iter_mut().enumerate() {
+            x.speaker = Some("Ana".into());
+            x.text = format!("Ana line {k}");
+        }
+        for (k, x) in second.sentences.iter_mut().enumerate() {
+            x.speaker = Some("Tom".into());
+            x.text = format!("Tom line {k}");
+        }
+        ctx.clips.push(second);
+        assert!(scene_roles(&ctx, &typed("vlog")).is_none());
     }
 
     fn typed(id: &str) -> StyleParams {

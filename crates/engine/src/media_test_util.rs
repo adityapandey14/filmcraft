@@ -28,6 +28,17 @@ pub fn make_movie(path: &Path, scene: DemoScene, w: u32, h: u32, frames: i64) {
 /// [`make_movie`] at `rate`, whose first frame is at timecode `start_tc` (frames at `rate`). Only
 /// `.mxf` (OP1a, ProRes + PCM) records it: MOV and MP4 exports write no timecode track.
 pub fn make_movie_at(path: &Path, scene: DemoScene, w: u32, h: u32, rate: FrameRate, frames: i64, start_tc: i64) {
+    write_movie(path, scene, w, h, rate, &[(0, frames)], start_tc);
+}
+
+/// [`make_movie`] with black between `parts` (start frame, length in frames): the scene plays only
+/// in those parts of the movie, which ends with the last part.
+pub fn make_movie_with_black(path: &Path, scene: DemoScene, w: u32, h: u32, parts: &[(i64, i64)]) {
+    write_movie(path, scene, w, h, FrameRate::FPS_24, parts, 0);
+}
+
+fn write_movie(path: &Path, scene: DemoScene, w: u32, h: u32, rate: FrameRate, parts: &[(i64, i64)], start_tc: i64) {
+    let frames = parts.iter().map(|(a, n)| a + n).max().unwrap_or(1);
     let dur = rate.tick_of(frames);
     let src = GeneratorSource::new(Generator::Demo(scene), w, h, rate, dur);
     let info = src.info().clone();
@@ -47,15 +58,21 @@ pub fn make_movie_at(path: &Path, scene: DemoScene, w: u32, h: u32, rate: FrameR
     };
     let item = p.add_item("scene", Label::Iris, ItemKind::Media(Box::new(clip)), None);
     let seq = p.new_sequence("s", SequenceSettings { width: w, height: h, frame_rate: rate, ..Default::default() }, 1, 1, None);
-    let r = TimeRange::new(Tick::ZERO, dur);
-    let mut v = p.make_track_item(item, TrackKind::Video, Tick::ZERO, r, rate).unwrap();
-    for e in &mut v.effects {
-        filmcraft_project::resolve_auto_points(e, (w, h), (w, h));
+    let mut placed = Vec::new();
+    for &(start, n) in parts {
+        let (at, r) = (rate.tick_of(start), TimeRange::new(rate.tick_of(start), rate.tick_of(n)));
+        let mut v = p.make_track_item(item, TrackKind::Video, at, r, rate).unwrap();
+        for e in &mut v.effects {
+            filmcraft_project::resolve_auto_points(e, (w, h), (w, h));
+        }
+        let a = p.make_track_item(item, TrackKind::Audio, at, r, rate).unwrap();
+        placed.push((v, a));
     }
-    let a = p.make_track_item(item, TrackKind::Audio, Tick::ZERO, r, rate).unwrap();
     let q = p.sequence_mut(seq).unwrap();
-    q.video_tracks[0].items.push(v);
-    q.audio_tracks[0].items.push(a);
+    for (v, a) in placed {
+        q.video_tracks[0].items.push(v);
+        q.audio_tracks[0].items.push(a);
+    }
     q.start_timecode = start_tc;
     let fmt = match path.extension().and_then(|e| e.to_str()) {
         Some("mp4") => filmcraft_export::Format::H264,
