@@ -671,12 +671,15 @@ struct Work {
     fps: f64,
     has_audio: bool,
     words: Vec<(f64, f64, String)>,
+    /// Find the beats of its sound (a music video cuts on them).
+    beats: bool,
 }
 
 fn start_analysis(s: &mut Session, i: usize, wait: bool) -> Result<()> {
     s.ai_jobs[i].started = true;
     let id = s.ai_jobs[i].job;
     let req = s.ai_jobs[i].request.clone();
+    let want_beats = req.video_type.as_ref().is_some_and(|t| t.keep_song);
     let mut work = Vec::new();
     for (k, item) in req.items.iter().enumerate() {
         let Some((root, m, range)) = s.project.resolve_media(*item) else { continue };
@@ -696,7 +699,18 @@ fn start_analysis(s: &mut Session, i: usize, wait: bool) -> Result<()> {
             .unwrap_or_default();
         let name = s.project.item(*item).map(|it| it.name.clone()).unwrap_or_default();
         work.push((
-            Work { index: k, name, src, seconds, width: v.width, height: v.height, fps: v.frame_rate.as_f64(), has_audio: m.info.has_audio(), words },
+            Work {
+                index: k,
+                name,
+                src,
+                seconds,
+                width: v.width,
+                height: v.height,
+                fps: v.frame_rate.as_f64(),
+                has_audio: m.info.has_audio(),
+                words,
+                beats: want_beats,
+            },
             offset,
         ));
     }
@@ -1102,6 +1116,7 @@ fn analyse_clip(
             sh.loudness = loudness(&w.src, offset + sh.start, sh.seconds().min(20.0));
         }
     }
+    let beats = if w.beats && w.has_audio && w.words.is_empty() { beats_of(&w.src, offset, w.seconds, warnings, &w.name) } else { Vec::new() };
     // stills of the most striking shots, for models that see and for labelling
     let mut order: Vec<usize> = (0..shots.len()).collect();
     order.sort_by(|x, y| {
@@ -1129,7 +1144,24 @@ fn analyse_clip(
         has_audio: w.has_audio,
         shots,
         sentences,
+        beats,
     })
+}
+
+/// Beat times of a clip's sound, media seconds of the clip (empty when it has no steady beat).
+fn beats_of(src: &filmcraft_media::SharedSource, offset: f64, seconds: f64, warnings: &mut Vec<String>, name: &str) -> Vec<f64> {
+    const SR: u32 = 22_050;
+    let secs = seconds.min(filmcraft_audio_dsp::remix::MAX_ANALYSIS_SECONDS as f64);
+    let frames = (secs * f64::from(SR)) as usize;
+    let Ok(buf) = src.audio((offset * f64::from(SR)) as i64, frames, SR) else { return Vec::new() };
+    let refs: Vec<&[f32]> = buf.channels.iter().map(Vec::as_slice).collect();
+    match filmcraft_audio_dsp::remix::analyze(&refs, SR) {
+        Ok(a) => a.beats.iter().map(|b| *b as f64 / f64::from(SR)).collect(),
+        Err(e) => {
+            warnings.push(format!("{name}: no beat found in its sound ({e}); the pictures change at an even pace"));
+            Vec::new()
+        }
+    }
 }
 
 /// Sound level of a stretch, 0 (silent) to 1 (loud).
@@ -1361,6 +1393,7 @@ fn apply_plan(s: &mut Session, req: &AutoRequest, planned: &Planned) -> Result<V
     let seq = s.state.active_sequence.ok_or(EngineError::NoSequence)?;
     let mut b = Build { req, planned, seq, fw, fh, placed: Vec::new(), edit_end: Tick::ZERO, warnings: planned.warnings.clone() };
     place_pieces(s, &mut b)?;
+    let song = add_song(s, &mut b);
     fill_frames(s, &mut b);
     let transitions = add_transitions(s, &b);
     add_look(s, &mut b);
@@ -1398,6 +1431,7 @@ fn apply_plan(s: &mut Session, req: &AutoRequest, planned: &Planned) -> Result<V
         "look": plan.look,
         "captions": captions,
         "music": music,
+        "song": song,
         "stickers": stickers,
         "chapters": chapters,
         "videoType": req.video_type.as_ref().map(|t| t.id),
@@ -1413,7 +1447,8 @@ fn place_pieces(s: &mut Session, b: &mut Build) -> Result<()> {
     let mut cursor = Tick::ZERO;
     for (k, seg) in b.plan().segments.iter().enumerate() {
         let Some(item) = b.req.items.get(seg.clip).copied() else { continue };
-        let has_audio = b.ctx().clips.get(seg.clip).is_some_and(|c| c.has_audio);
+        // under a song the pieces bring only their pictures
+        let has_audio = b.plan().song.is_none() && b.ctx().clips.get(seg.clip).is_some_and(|c| c.has_audio);
         let mut p = json!({
             "item": item,
             "track": "V1",
@@ -1451,6 +1486,28 @@ fn place_pieces(s: &mut Session, b: &mut Build) -> Result<()> {
     }
     b.edit_end = cursor;
     Ok(())
+}
+
+/// The song of a music video on A1 from the start, whole and without a cut, as long as the edit.
+fn add_song(s: &mut Session, b: &mut Build) -> Value {
+    let Some(song) = b.plan().song.clone() else { return Value::Null };
+    let Some(item) = b.req.items.get(song.clip).copied() else { return Value::Null };
+    let span = (song.end - song.start).min(b.edit_end.seconds());
+    let r = s.execute(
+        "timeline.place",
+        json!({"item": item, "track": "A1", "time": 0, "sourceIn": {"seconds": song.start}, "duration": ticks(span), "video": false}),
+    );
+    match r {
+        Ok(v) => {
+            let clips = clip_ids(&v);
+            let _ = s.execute("essentialSound.setType", json!({"clips": clips, "type": "music"}));
+            json!({"clip": b.ctx().clips.get(song.clip).map(|c| c.name.clone()), "in": song.start, "seconds": span, "reason": song.reason})
+        }
+        Err(e) => {
+            b.warnings.push(format!("the song was not placed: {e}"));
+            Value::Null
+        }
+    }
 }
 
 /// Every piece fills the frame (a wide clip in a tall frame is cropped, not letterboxed), then

@@ -53,14 +53,14 @@ Pick **Kind of Video** at the top of AI Auto Edit… (`videoType` in `ai.autoEdi
 | `listicle` | 16:9 | 10 min | number one teased, items one by one, best last |
 | `challenge` | 16:9 | 14 min | stakes up front, rising tension, outcome at the end |
 | `documentary` | 16:9 | 20 min | a question up front, acts, narration kept whole |
-| `music_video` | 16:9 | 4 min | cut on the beat, strong look, no captions |
+| `music_video` | 16:9 | the song | the footage's own song plays whole, pictures change on its beats, strong look, no captions |
 | `live_highlights` | 16:9 | 10 min | the best stream moments, setup and payoff kept together |
 | `with_me` | 16:9 | 30 min | calm, long shots, soft music, no stickers |
 | `behind_the_scenes` | 16:9 | 8 min | the finished thing first, then the making |
 | `event_film` | 16:9 | 10 min | trailer-like opening, vows and speeches kept whole |
 | `ride_vlog` | 16:9 | 15 min | best stretch of road first, then the route |
 
-Every type but `music_video` keeps spoken sentences whole, also where the camera angle changes in the middle of one, and leaves out the silences of someone talking to the camera; footage nobody speaks in is spread between the spoken parts instead of waiting at the end. `vlog`, `unboxing`, `reaction`, `podcast`, `gaming`, `event_film` and `ride_vlog` open cold: their strongest moments play once at the start and again in their place. `short` and `podcast_clips` keep to one continuous stretch of talk rather than the best lines from all over the footage, opened by its punchiest line.
+Every type but `music_video` keeps spoken sentences whole, also where the camera angle changes in the middle of one, and leaves out the silences of someone talking to the camera; footage nobody speaks in is spread between the spoken parts instead of waiting at the end. `vlog`, `unboxing`, `reaction`, `podcast`, `gaming`, `event_film` and `ride_vlog` open cold: their strongest moments play once at the start and again in their place. `music_video` takes the song from the longest clip that has music and nobody talking, plays it whole and without a cut, and changes pictures from all the clips on its beats (found in the sound); without a steady beat the pictures change at an even pace. `gaming` and `live_highlights` tell the run in order, replay loud moments in slow motion and never fast-forward. A tutorial opens on the line that mentions the finished result, an unboxing on the reveal, a review on the verdict tease, a challenge on its stakes. `short` and `podcast_clips` keep to one continuous stretch of talk rather than the best lines from all over the footage, opened by its punchiest line.
 
 With a type, the edit also gets **chapter markers** on the sequence (not for `short` and `podcast_clips`, where the site shows none), and an **upload kit** is saved (switch it off with **Save an upload kit**, `uploadKit: false`; ask for one without a type with `uploadKit: true`):
 

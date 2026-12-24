@@ -160,6 +160,24 @@ pub struct EditPlan {
     /// The planner's own explanation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    /// A song from the footage played whole under the edit (a music video): the pieces then
+    /// bring only their pictures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub song: Option<SongCue>,
+}
+
+/// A stretch of one clip's sound, played without a cut from the start of the edit.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SongCue {
+    /// Index of the clip in the context.
+    pub clip: usize,
+    /// Media seconds of the clip.
+    #[serde(rename = "in")]
+    pub start: f64,
+    #[serde(rename = "out")]
+    pub end: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 fn source_aspect() -> Aspect {
@@ -341,8 +359,26 @@ impl EditPlan {
         }
         self.transition_frames = self.transition_frames.clamp(2, 60);
         self.title = self.title.take().map(|t| clip_text(t.trim())).filter(|t| !t.is_empty());
+        if let Some(song) = self.song.take() {
+            self.song = checked_song(song, ctx, &mut notes);
+        }
         Ok(notes)
     }
+}
+
+/// A song cue kept inside its clip, or dropped when the clip has no sound or the song is too short.
+fn checked_song(song: SongCue, ctx: &VideoContext, notes: &mut Vec<String>) -> Option<SongCue> {
+    let Some(c) = ctx.clips.get(song.clip).filter(|c| c.has_audio) else {
+        notes.push(format!("song clip {} has no sound and was left out", song.clip + 1));
+        return None;
+    };
+    let start = finite_or(song.start, 0.0).clamp(0.0, c.seconds.max(0.0));
+    let end = finite_or(song.end, c.seconds).clamp(start, c.seconds.max(start));
+    if end - start < MIN_SEGMENT_SECONDS {
+        notes.push("the song was too short and was left out".into());
+        return None;
+    }
+    Some(SongCue { start, end, reason: song.reason.map(|r| clip_text(r.trim())), ..song })
 }
 
 fn finite_or(v: f64, d: f64) -> f64 {
@@ -428,6 +464,7 @@ mod tests {
             music: vec![],
             stickers: vec![],
             notes: None,
+            song: None,
         }
     }
 

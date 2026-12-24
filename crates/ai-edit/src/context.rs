@@ -62,6 +62,9 @@ pub struct ClipContext {
     /// Sentences of the transcript, in media time (empty without one).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sentences: Vec<Sentence>,
+    /// Beats of the clip's own music, media seconds (only measured for a music video).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beats: Vec<f64>,
 }
 
 /// A music track the user offered (their own library), by file name and the moods it suits.

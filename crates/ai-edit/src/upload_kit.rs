@@ -473,25 +473,33 @@ pub fn chapters(plan: &EditPlan, ctx: &VideoContext, video_type: Option<&VideoTy
             "Intro".to_string()
         } else {
             match (id, words) {
-                // the speaker already numbers it ("Step two, add…", "Number three, eggs")
-                ("tutorial", Some(w)) if w.to_lowercase().starts_with("step ") => w,
-                ("listicle", Some(w)) if w.to_lowercase().starts_with("number ") => w,
-                ("tutorial", Some(w)) => format!("Step {number}: {w}"),
+                // the speaker's own numbering wins ("Step two, add…", "And number one, lemons"); a
+                // count of our own would disagree with it, so a part without one gets none
+                ("tutorial", Some(w)) => from_word(&w, "step ").unwrap_or(w),
+                ("listicle", Some(w)) => from_word(&w, "number ").unwrap_or(w),
                 ("tutorial", None) => format!("Step {number}"),
-                ("listicle", Some(w)) => format!("#{} {w}", bounds.len() - n),
-                ("listicle", None) => format!("#{}", bounds.len() - n),
                 (_, Some(w)) => w,
                 (_, None) => format!("Part {number}"),
             }
         };
         title = truncate_chars(&site_text(&title), 48);
         if used.contains(&title) {
-            title = format!("{title} ({number})");
+            // the same name again (one long clip): it joins the chapter before when enough are left
+            if out.len() + bounds.len() - n > CHAPTERS_MIN {
+                continue;
+            }
+            title = format!("{title}, part {number}");
         }
         used.push(title.clone());
         out.push(Chapter { start: if n == 0 { 0.0 } else { starts[b] }, title });
     }
     out
+}
+
+/// `text` from the first `word` on, capitalised ("And number one, lemons" → "Number one, lemons").
+fn from_word(text: &str, word: &str) -> Option<String> {
+    let i = text.to_lowercase().find(word)?;
+    text.get(i..).map(capitalise)
 }
 
 /// What keeps chapters from showing: the site needs the first at 0:00, at least three, in order,
@@ -663,6 +671,13 @@ pub fn builtin_metadata(input: &KitInput, chapters: &[Chapter]) -> Metadata {
         }
         let t = p.replace("{topic}", &topic);
         if !titles.contains(&t) {
+            titles.push(t);
+        }
+    }
+    // too few left (the subject already says what the patterns add): plain ones that always fit
+    let minutes = (input.plan.edit_seconds() / 60.0).round().max(1.0);
+    for t in [format!("{topic}: full video"), format!("{topic} ({minutes:.0} min)")] {
+        if titles.len() < 3 && !titles.contains(&t) {
             titles.push(t);
         }
     }
@@ -1070,8 +1085,15 @@ mod tests {
             music: Vec::new(),
             stickers: Vec::new(),
             notes: None,
+            song: None,
         };
         (ctx, plan)
+    }
+
+    #[test]
+    fn chapter_titles_keep_the_speakers_numbering() {
+        assert_eq!(from_word("And number one, lemons", "number ").as_deref(), Some("Number one, lemons"));
+        assert_eq!(from_word("Here we go", "number "), None);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! The same footage, style and variation always give the same plan.
 
 use crate::context::{ClipContext, Sentence, Shot, VideoContext};
-use crate::plan::{EditPlan, MusicCue, STICKERS, Segment, StickerCue, closest_mood};
+use crate::plan::{EditPlan, MusicCue, STICKERS, Segment, SongCue, StickerCue, closest_mood};
 use crate::styles::StyleParams;
 
 /// Small deterministic generator (xorshift64*), so plans repeat exactly.
@@ -47,6 +47,10 @@ struct Piece {
     motion: f64,
     speech: Option<String>,
     unit: usize,
+    /// Sound level of its shot.
+    loud: f64,
+    /// Its words mark it as the opening line ([`StyleParams::hook_words`]).
+    hooked: bool,
 }
 
 fn shot_score(s: &Shot, style: &StyleParams) -> f64 {
@@ -115,7 +119,8 @@ fn candidates(ctx: &VideoContext, style: &StyleParams) -> Vec<Piece> {
             let parts: Vec<&Shot> = clip.shots.iter().filter(|s| s.end > *a && s.start < *b).collect();
             // a line with a reaction in it ("wow", "no way", a question) is a stronger moment
             let punch = if sticker_for(text).is_some() { 0.3 } else { 0.0 } + if text.contains(['?', '!']) { 0.15 } else { 0.0 };
-            let unit_score = parts.iter().map(|s| shot_score(s, style)).fold(f64::MIN, f64::max) + 0.5 + punch;
+            let hooked = has_any(text, &style.hook_words);
+            let unit_score = parts.iter().map(|s| shot_score(s, style)).fold(f64::MIN, f64::max) + 0.5 + punch + if hooked { 0.6 } else { 0.0 };
             let mut first = true;
             for (k, sh) in parts.iter().enumerate() {
                 let (pa, pb) = (a.max(sh.start), b.min(sh.end));
@@ -127,7 +132,18 @@ fn candidates(ctx: &VideoContext, style: &StyleParams) -> Vec<Piece> {
                 }
                 let speech = Some(if first { text.clone() } else { String::new() });
                 first = false;
-                out.push(Piece { shot: sh.id.clone(), clip: sh.clip, start: pa, end: pb, score: unit_score, motion: sh.motion, speech, unit });
+                out.push(Piece {
+                    shot: sh.id.clone(),
+                    clip: sh.clip,
+                    start: pa,
+                    end: pb,
+                    score: unit_score,
+                    motion: sh.motion,
+                    speech,
+                    unit,
+                    loud: sh.loudness,
+                    hooked,
+                });
             }
             unit += 1;
         }
@@ -169,6 +185,8 @@ fn candidates(ctx: &VideoContext, style: &StyleParams) -> Vec<Piece> {
                         motion: shot.motion,
                         speech,
                         unit,
+                        loud: shot.loudness,
+                        hooked: false,
                     });
                     unit += 1;
                 }
@@ -195,16 +213,23 @@ const STICKER_WORDS: &[(&[&str], &str)] = &[
     (&["twist", "plot", "suddenly"], "plottwist"),
 ];
 
-fn sticker_for(text: &str) -> Option<&'static str> {
-    // whole words only: "hot" is not in "shot", "mind" is not in "remind"
+/// Whether `text` says one of `triggers`: whole words or phrases, so "hot" is not in "shot" and
+/// "mind" is not in "remind"; a trigger with punctuation ("really?") is matched as written.
+fn says<S: AsRef<str>>(text: &str, triggers: &[S]) -> bool {
     let t = text.to_lowercase();
     let words = format!(" {} ", t.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "));
-    STICKER_WORDS
+    triggers
         .iter()
-        .find(|(triggers, _)| {
-            triggers.iter().any(|w| if w.chars().all(|c| c.is_alphanumeric() || c == ' ') { words.contains(&format!(" {w} ")) } else { t.contains(w) })
-        })
-        .map(|(_, s)| *s)
+        .map(AsRef::as_ref)
+        .any(|w| if w.chars().all(|c| c.is_alphanumeric() || c == ' ') { words.contains(&format!(" {w} ")) } else { t.contains(w) })
+}
+
+fn has_any(text: &str, words: &[String]) -> bool {
+    !words.is_empty() && says(text, words)
+}
+
+fn sticker_for(text: &str) -> Option<&'static str> {
+    STICKER_WORDS.iter().find(|(triggers, _)| says(text, triggers)).map(|(_, s)| *s)
 }
 
 /// Words of the speech that set the music's mood (counted over all speech).
@@ -279,7 +304,12 @@ fn cold_open(pieces: &mut Vec<Piece>, units: &mut Vec<Vec<usize>>, chosen: Vec<u
     let total: f64 = chosen.iter().map(|u| unit_len(pieces, &units[*u])).sum();
     let talk: f64 = chosen.iter().filter(|u| spoken(pieces, &units[**u])).map(|u| unit_len(pieces, &units[*u])).sum();
     let want_talk = talk >= total * 0.3;
-    let mut best: Vec<usize> = chosen.iter().copied().filter(|u| spoken(pieces, &units[*u]) == want_talk).collect();
+    let hooked = |u: &usize| units[*u].first().is_some_and(|&i| pieces[i].hooked);
+    // the line the type opens on (the result, the reveal), else the strongest moments
+    let mut best: Vec<usize> = chosen.iter().copied().filter(hooked).collect();
+    if best.is_empty() {
+        best = chosen.iter().copied().filter(|u| spoken(pieces, &units[*u]) == want_talk).collect();
+    }
     if best.is_empty() {
         best = chosen.clone();
     }
@@ -374,12 +404,135 @@ fn interleave_broll(ctx: &VideoContext, pieces: &[Piece], units: &[Vec<usize>], 
     out
 }
 
+/// A transition from the style's mix (none for a plain cut).
+fn pick_transition(style: &StyleParams, rng: &mut Rng) -> Option<String> {
+    let list: Vec<&(String, f64)> = style.transitions.iter().filter(|(t, _)| t != "cut").collect();
+    let total: f64 = list.iter().map(|(_, w)| w).sum();
+    if total <= 0.0 {
+        return None;
+    }
+    let mut r = rng.unit() * total;
+    for (t, w) in &list {
+        if r < *w {
+            return Some(t.clone());
+        }
+        r -= w;
+    }
+    list.last().map(|(t, _)| t.clone())
+}
+
+/// The clip whose sound is the song of a music video: the longest clip with sound, nobody talking
+/// in it and something loud in it.
+fn song_clip(ctx: &VideoContext) -> Option<usize> {
+    ctx.clips
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.has_audio && c.sentences.is_empty() && c.seconds >= 10.0 && c.shots.iter().any(|s| s.loudness > 0.15))
+        .max_by(|a, b| a.1.seconds.total_cmp(&b.1.seconds))
+        .map(|(k, _)| k)
+}
+
+/// A music video on the footage's own song: the song plays whole, without a cut, and the pictures
+/// change on its beats, every few beats (a longer hold now and then), from the strongest shots of
+/// all the clips, each used as little as possible.
+fn song_plan(ctx: &VideoContext, style: &StyleParams, song: usize, rng: &mut Rng, title: Option<&str>) -> EditPlan {
+    let clip = &ctx.clips[song];
+    let length = clip.seconds.min(style.target_seconds.max(10.0));
+    let mut beats: Vec<f64> = clip.beats.iter().copied().filter(|b| *b > 0.05 && *b < length - 0.05).collect();
+    let on_beat = beats.len() >= 8;
+    let period = if on_beat { (beats[beats.len() - 1] - beats[0]) / (beats.len() - 1) as f64 } else { 0.5 };
+    if !on_beat {
+        beats = (1..).map(|k| k as f64 * period).take_while(|t| *t < length - 0.05).collect();
+    }
+    // whole beats per picture, never so short that the plan runs out of pieces
+    let shortest = style.shot_seconds.max(style.min_shot_seconds).max(length / (crate::plan::MAX_SEGMENTS as f64 * 0.8));
+    let step = (shortest / period.max(0.05)).round().max(1.0) as usize;
+    let mut cuts = vec![0.0];
+    let mut k = 0usize;
+    loop {
+        k += if cuts.len() == 1 || rng.unit() < 0.25 { step * 2 } else { step };
+        let Some(&t) = beats.get(k.saturating_sub(1)) else { break };
+        cuts.push(t);
+    }
+    if cuts.last().is_some_and(|t| length - t < 0.4) {
+        cuts.pop();
+    }
+    cuts.push(length);
+    // the shots pictures can come from: nobody talking, long enough to show something
+    let shots: Vec<&Shot> = ctx.shots().filter(|s| s.speech_ratio < 0.3 && s.seconds() >= 0.3).collect();
+    let mut used = vec![0.0f64; shots.len()];
+    let mut times = vec![0usize; shots.len()];
+    let mut last: Option<usize> = None;
+    let mut segments: Vec<Segment> = Vec::new();
+    for w in cuts.windows(2) {
+        let d = w[1] - w[0];
+        let pick = (0..shots.len())
+            .filter(|&i| Some(i) != last && shots[i].seconds() >= d * 0.5)
+            .max_by(|a, b| {
+                let v = |i: usize| shot_score(shots[i], style) + 0.4 * shots[i].loudness - 0.5 * times[i] as f64;
+                v(*a).total_cmp(&v(*b))
+            })
+            .or(last);
+        let Some(i) = pick else { break };
+        let sh = shots[i];
+        let mut speed = if rng.unit() < style.slow_rate && sh.motion >= 0.25 { style.slow_speed } else { 100.0 };
+        let mut src = d * speed / 100.0;
+        if src > sh.seconds() {
+            // a short shot fills its beats in slow motion
+            speed = (sh.seconds() / d * 100.0).max(10.0);
+            src = sh.seconds();
+        }
+        // carry on through the shot where it was left, from the top when it runs out
+        let room = (sh.seconds() - src).max(0.0);
+        let start = sh.start + if room > 0.0 { used[i] % (room + 1e-9) } else { 0.0 };
+        used[i] += src;
+        times[i] += 1;
+        last = Some(i);
+        let transition = if !segments.is_empty() && rng.unit() < style.transition_rate * 0.5 { pick_transition(style, rng) } else { None };
+        let zoom = if rng.unit() < style.zoom_rate { style.zoom_scale } else { 100.0 };
+        let caption = (segments.is_empty() && style.hook_title).then(|| title.map(str::to_string)).flatten();
+        segments.push(Segment { shot: sh.id.clone(), clip: sh.clip, start, end: start + src, speed, transition, zoom, caption });
+    }
+    let mut plan = EditPlan {
+        title: title.map(str::to_string),
+        aspect: style.aspect,
+        look: style.look.clone(),
+        look_intensity: style.look_intensity,
+        vignette: style.vignette,
+        saturation: style.saturation,
+        contrast: style.contrast,
+        captions: false,
+        transition_frames: style.transition_frames.round().clamp(2.0, 60.0) as u32,
+        segments,
+        music: Vec::new(),
+        stickers: Vec::new(),
+        notes: None,
+        song: Some(SongCue {
+            clip: song,
+            start: 0.0,
+            end: length,
+            reason: Some(if on_beat {
+                format!("the song of {} plays whole; pictures change on its beats ({:.0} BPM)", clip.name, 60.0 / period)
+            } else {
+                format!("the song of {} plays whole; no steady beat found, so pictures change every half second or so", clip.name)
+            }),
+        }),
+    };
+    plan.notes = Some(explain(style, &plan));
+    plan
+}
+
 /// Make a plan. `variation` changes the random choices (0 is the default plan); `title` is text
 /// for the opening hook.
 pub fn plan(ctx: &VideoContext, style: &StyleParams, variation: u64, title: Option<&str>) -> EditPlan {
     let ids: String = ctx.clips.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join("|");
     let mut rng =
         Rng::new(hash(&ids) ^ hash(&format!("{:.3}{:.3}{}", style.shot_seconds, style.energy, style.look)) ^ variation.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    if style.keep_song
+        && let Some(song) = song_clip(ctx)
+    {
+        return song_plan(ctx, style, song, &mut rng, title);
+    }
     let mut pieces = candidates(ctx, style);
     let target =
         if style.keep_speech && !style.one_moment && style.target_seconds >= ctx.total_seconds() { f64::INFINITY } else { style.target_seconds.max(3.0) };
@@ -421,9 +574,12 @@ pub fn plan(ctx: &VideoContext, style: &StyleParams, variation: u64, title: Opti
         let total: f64 = chosen_units.iter().map(|u| unit_len(&pieces, &units[*u])).sum();
         let talk: f64 = chosen_units.iter().filter(|u| spoken(&pieces, &units[**u])).map(|u| unit_len(&pieces, &units[*u])).sum();
         let talk_led = style.keep_speech && talk >= total * 0.3;
-        let best = (0..chosen_units.len())
-            .filter(|&k| talk_led || !spoken(&pieces, &units[chosen_units[k]]))
-            .max_by(|a, b| pieces[units[chosen_units[*a]][0]].score.total_cmp(&pieces[units[chosen_units[*b]][0]].score));
+        let hooked = (0..chosen_units.len()).find(|&k| units[chosen_units[k]].first().is_some_and(|&i| pieces[i].hooked));
+        let best = hooked.or_else(|| {
+            (0..chosen_units.len())
+                .filter(|&k| talk_led || !spoken(&pieces, &units[chosen_units[k]]))
+                .max_by(|a, b| pieces[units[chosen_units[*a]][0]].score.total_cmp(&pieces[units[chosen_units[*b]][0]].score))
+        });
         if let Some(k) = best {
             let hook = chosen_units.remove(k);
             chosen_units.insert(0, hook);
@@ -438,21 +594,7 @@ pub fn plan(ctx: &VideoContext, style: &StyleParams, variation: u64, title: Opti
         }
     }
 
-    let pick_transition = |rng: &mut Rng| -> Option<String> {
-        let list: Vec<&(String, f64)> = style.transitions.iter().filter(|(t, _)| t != "cut").collect();
-        let total: f64 = list.iter().map(|(_, w)| w).sum();
-        if total <= 0.0 {
-            return None;
-        }
-        let mut r = rng.unit() * total;
-        for (t, w) in &list {
-            if r < *w {
-                return Some(t.clone());
-            }
-            r -= w;
-        }
-        list.last().map(|(t, _)| t.clone())
-    };
+    let pick_transition = |rng: &mut Rng| pick_transition(style, rng);
 
     let mut segments: Vec<Segment> = Vec::new();
     let mut zoomed_last = false;
@@ -468,12 +610,12 @@ pub fn plan(ctx: &VideoContext, style: &StyleParams, variation: u64, title: Opti
         let mut speed = 100.0;
         if p.speech.is_none() {
             let r = rng.unit();
-            if r < style.slow_rate && p.motion >= 0.25 {
+            if r < style.slow_rate && (p.motion >= 0.25 || p.loud >= 0.6) {
                 speed = style.slow_speed;
                 // slow motion shows less of the shot for about the same time on screen
                 let keep = ((p.end - p.start) * speed / 100.0).max(crate::plan::MIN_SEGMENT_SECONDS * 2.0);
                 p.end = (p.start + keep).min(p.end);
-            } else if r < style.slow_rate + style.fast_rate && p.motion < 0.6 {
+            } else if r >= style.slow_rate && r < style.slow_rate + style.fast_rate && p.motion < 0.6 {
                 speed = style.fast_speed;
             }
         }
@@ -505,6 +647,7 @@ pub fn plan(ctx: &VideoContext, style: &StyleParams, variation: u64, title: Opti
         music: Vec::new(),
         stickers: Vec::new(),
         notes: None,
+        song: None,
     };
     let speech: Vec<Option<String>> = chosen.iter().map(|&i| pieces[i].speech.clone()).collect();
     plan.music = music_cues(ctx, style, &plan, &speech);
@@ -701,6 +844,7 @@ mod tests {
                 has_audio: true,
                 shots,
                 sentences,
+                beats: Vec::new(),
             });
         }
         VideoContext { clips, ..Default::default() }
@@ -816,6 +960,7 @@ mod tests {
             has_audio: true,
             shots,
             sentences,
+            beats: Vec::new(),
         };
         VideoContext {
             clips: vec![clip("c1", "talk.mov", 60.0, talk_shots, sentences), clip("c2", "street.mov", 32.0, broll_shots, Vec::new())],
@@ -908,5 +1053,71 @@ mod tests {
         assert_eq!(sticker_for("that was a great shot, remind me"), None);
         assert_eq!(sticker_for("this is lit"), Some("fire"));
         assert_eq!(sticker_for("Haha, no"), Some("lol"));
+    }
+    /// A song clip (sound, nobody talking, a beat every half second) and a second clip of pictures.
+    fn song_and_pictures() -> VideoContext {
+        let shots = |c: usize, n: usize, len: f64| -> Vec<Shot> {
+            (0..n)
+                .map(|s| Shot {
+                    id: format!("c{}s{}", c + 1, s + 1),
+                    clip: c,
+                    start: s as f64 * len,
+                    end: (s + 1) as f64 * len,
+                    motion: 0.2 + 0.1 * (s % 5) as f64,
+                    brightness: 0.5,
+                    colorfulness: 0.5,
+                    loudness: if c == 0 { 0.6 } else { 0.0 },
+                    ..Default::default()
+                })
+                .collect()
+        };
+        let song = ClipContext {
+            id: "c1".into(),
+            name: "song.mov".into(),
+            seconds: 60.0,
+            has_audio: true,
+            shots: shots(0, 10, 6.0),
+            beats: (1..120).map(|k| k as f64 * 0.5).collect(),
+            ..Default::default()
+        };
+        let pictures = ClipContext { id: "c2".into(), name: "street.mov".into(), seconds: 30.0, shots: shots(1, 6, 5.0), ..Default::default() };
+        VideoContext { clips: vec![song, pictures], ..Default::default() }
+    }
+
+    #[test]
+    fn a_music_video_keeps_the_song_whole_and_cuts_the_pictures_on_its_beats() {
+        let ctx = song_and_pictures();
+        let mut p = plan(&ctx, &typed("music_video"), 0, None);
+        assert!(p.validate(&ctx, &typed("music_video")).is_ok());
+        let song = p.song.clone().unwrap_or_else(|| panic!("no song"));
+        assert_eq!(song.clip, 0);
+        assert!(song.end - song.start >= ctx.clips[0].seconds - 1e-6, "{song:?}");
+        assert!((p.edit_seconds() - (song.end - song.start)).abs() < 0.01, "{} s of pictures", p.edit_seconds());
+        assert!(p.music.is_empty() && p.stickers.is_empty());
+        assert!(p.segments.iter().any(|s| s.clip == 1), "the other clip's pictures are used too");
+        let beats = &ctx.clips[0].beats;
+        for t in &p.segment_starts()[1..] {
+            assert!(beats.iter().any(|b| (b - t).abs() < 0.01), "cut at {t} s is off the beat");
+        }
+    }
+
+    #[test]
+    fn gaming_highlights_are_never_sped_up_and_slow_down_loud_moments() {
+        let mut ctx = song_and_pictures();
+        ctx.clips[0].beats.clear();
+        let p = plan(&ctx, &typed("gaming"), 0, None);
+        assert!(p.song.is_none());
+        assert!(p.segments.iter().all(|s| s.speed <= 100.0 + 1e-9), "{:?}", p.segments.iter().map(|s| s.speed).collect::<Vec<_>>());
+        assert!(p.segments.iter().any(|s| s.speed < 100.0));
+    }
+
+    #[test]
+    fn a_tutorial_opens_on_its_finished_result() {
+        let mut ctx = talk_and_broll();
+        ctx.clips[0].sentences[5].text = "here is the finished result".into();
+        let p = plan(&ctx, &typed("tutorial"), 0, None);
+        let line = &ctx.clips[0].sentences[5];
+        let open = &p.segments[0];
+        assert!(open.clip == 0 && line.start < open.end && line.end > open.start, "{open:?}");
     }
 }

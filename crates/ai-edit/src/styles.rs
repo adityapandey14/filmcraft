@@ -153,6 +153,12 @@ pub struct StyleParams {
     /// all over the footage.
     #[serde(default)]
     pub one_moment: bool,
+    /// A clip's own song plays whole under the edit and the pictures are cut on its beats.
+    #[serde(default)]
+    pub keep_song: bool,
+    /// Words that mark the line to open on ("result", "verdict"): a line with one is the hook.
+    #[serde(default)]
+    pub hook_words: Vec<String>,
 }
 
 /// One preset.
@@ -210,6 +216,8 @@ pub fn presets() -> Vec<StylePreset> {
                 sticker_rate: 0.15,
                 teaser_seconds: 0.0,
                 one_moment: false,
+                keep_song: false,
+                hook_words: Vec::new(),
             },
         },
         StylePreset {
@@ -249,6 +257,8 @@ pub fn presets() -> Vec<StylePreset> {
                 sticker_rate: 0.1,
                 teaser_seconds: 0.0,
                 one_moment: false,
+                keep_song: false,
+                hook_words: Vec::new(),
             },
         },
         StylePreset {
@@ -288,6 +298,8 @@ pub fn presets() -> Vec<StylePreset> {
                 sticker_rate: 0.0,
                 teaser_seconds: 0.0,
                 one_moment: false,
+                keep_song: false,
+                hook_words: Vec::new(),
             },
         },
         StylePreset {
@@ -327,6 +339,8 @@ pub fn presets() -> Vec<StylePreset> {
                 sticker_rate: 0.1,
                 teaser_seconds: 0.0,
                 one_moment: false,
+                keep_song: false,
+                hook_words: Vec::new(),
             },
         },
         StylePreset {
@@ -366,6 +380,8 @@ pub fn presets() -> Vec<StylePreset> {
                 sticker_rate: 0.08,
                 teaser_seconds: 0.0,
                 one_moment: false,
+                keep_song: false,
+                hook_words: Vec::new(),
             },
         },
         StylePreset {
@@ -424,6 +440,8 @@ pub fn presets() -> Vec<StylePreset> {
                 sticker_rate: 0.03,
                 teaser_seconds: 0.0,
                 one_moment: false,
+                keep_song: false,
+                hook_words: Vec::new(),
             },
         },
         StylePreset {
@@ -463,6 +481,8 @@ pub fn presets() -> Vec<StylePreset> {
                 sticker_rate: 0.06,
                 teaser_seconds: 0.0,
                 one_moment: false,
+                keep_song: false,
+                hook_words: Vec::new(),
             },
         },
         StylePreset {
@@ -504,6 +524,8 @@ pub fn presets() -> Vec<StylePreset> {
                 sticker_rate: 0.0,
                 teaser_seconds: 0.0,
                 one_moment: false,
+                keep_song: false,
+                hook_words: Vec::new(),
             },
         },
         StylePreset {
@@ -543,6 +565,8 @@ pub fn presets() -> Vec<StylePreset> {
                 sticker_rate: 0.0,
                 teaser_seconds: 0.0,
                 one_moment: false,
+                keep_song: false,
+                hook_words: Vec::new(),
             },
         },
         StylePreset {
@@ -582,6 +606,8 @@ pub fn presets() -> Vec<StylePreset> {
                 sticker_rate: 0.0,
                 teaser_seconds: 0.0,
                 one_moment: false,
+                keep_song: false,
+                hook_words: Vec::new(),
             },
         },
         StylePreset {
@@ -621,6 +647,8 @@ pub fn presets() -> Vec<StylePreset> {
                 sticker_rate: 0.1,
                 teaser_seconds: 0.0,
                 one_moment: false,
+                keep_song: false,
+                hook_words: Vec::new(),
             },
         },
         StylePreset {
@@ -660,6 +688,8 @@ pub fn presets() -> Vec<StylePreset> {
                 sticker_rate: 0.0,
                 teaser_seconds: 0.0,
                 one_moment: false,
+                keep_song: false,
+                hook_words: Vec::new(),
             },
         },
     ]
@@ -824,6 +854,8 @@ pub fn mix(weights: &[StyleWeight]) -> Option<StyleParams> {
         sticker_rate: avg(&|p| p.sticker_rate),
         teaser_seconds: avg(&|p| p.teaser_seconds),
         one_moment: vote(&|p| p.one_moment),
+        keep_song: vote(&|p| p.keep_song),
+        hook_words: Vec::new(),
     })
 }
 
