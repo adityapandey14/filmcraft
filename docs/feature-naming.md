@@ -59,3 +59,12 @@ The [keyboard guide](keyboard.md) explains compatibility and differences.
 4. Review current help/marketing copy and retain factual format/comparison references and required notices where appropriate.
 
 The app name, package names, file formats, iconography and existing first-party trademark license are unchanged.
+
+## Generate Vertical Videos (2026-12-25)
+
+The feature that makes several short 9:16 videos from a batch of videos and photos is labelled
+**Generate Vertical Videos…**, not with another company's name for short videos (Reels, Shorts,
+TikToks), under `AGENTS.md` rule 22 and `standards/naming.md` rule 5 (unclear means no): no
+trademark search could be run from the machine that made it. The command ids are `ai.generateReels`
+and `ai.reelStyles` (ids are outside the naming rule). The kinds of video use plain words: Best
+Moments, Beat Montage, Photo Story, Mini Vlog, Quick Cuts, Cinematic.

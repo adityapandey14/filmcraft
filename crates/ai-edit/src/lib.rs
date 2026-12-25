@@ -30,6 +30,7 @@ pub mod plan;
 pub mod planner;
 pub mod prompt;
 pub mod providers;
+pub mod reels;
 pub mod styles;
 pub mod upload_kit;
 pub mod video_types;

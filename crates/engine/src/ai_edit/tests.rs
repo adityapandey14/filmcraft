@@ -104,3 +104,60 @@ fn black_stretches_inside_a_clip_are_left_out_of_the_edit() {
         assert!(to <= 2.0 + 0.05 || from >= 3.0 - 0.05, "{e}");
     }
 }
+
+/// Two short clips and three photos, imported into a fresh session.
+fn clips_and_photos(name: &str) -> (Session, Vec<u64>) {
+    let dir = tmp_dir(name);
+    let a = dir.join("a.mov");
+    let b = dir.join("b.mov");
+    make_movie(&a, DemoScene::OceanSunset, 160, 90, 96);
+    make_movie(&b, DemoScene::CityNight, 160, 90, 96);
+    let mut paths = vec![a.to_string_lossy().into_owned(), b.to_string_lossy().into_owned()];
+    for k in 0..3u32 {
+        let p = dir.join(format!("photo{k}.png"));
+        image::RgbImage::from_fn(300, 200, |x, y| image::Rgb([(x * 3 + k * 60) as u8, (y * 4) as u8, ((x + y) / 2) as u8])).save(&p).unwrap();
+        paths.push(p.to_string_lossy().into_owned());
+    }
+    let mut s = Session::default();
+    let r = s.execute("file.import", json!({"paths": paths})).unwrap();
+    let items: Vec<u64> = r["items"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+    assert_eq!(items.len(), 5, "{r}");
+    (s, items)
+}
+
+#[test]
+fn vertical_videos_are_built_each_in_its_own_sequence_and_undone_in_one_step() {
+    let (mut s, items) = clips_and_photos("ai-reels");
+    let before = s.project.sequences().count();
+    let r = s
+        .execute(
+            "ai.generateReels",
+            json!({"items": items, "count": 3, "styles": ["beat_montage", "photo_story", "cinematic"], "transcribe": false, "wait": true}),
+        )
+        .unwrap();
+    let videos = r["videos"].as_array().unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(videos.len(), 3, "{r}");
+    assert_eq!(s.project.sequences().count(), before + 3, "{r}");
+    for v in videos {
+        let seq = s.project.sequence(filmcraft_project::ItemId(v["sequence"].as_u64().unwrap())).unwrap();
+        assert!(seq.settings.height > seq.settings.width, "{v}");
+        assert!(!seq.video_tracks[0].items.is_empty(), "{v}");
+        assert!(seq.audio_tracks.iter().skip(1).any(|t| !t.items.is_empty()), "no music: {v}");
+    }
+    // the photos move: their Motion is animated
+    let story = videos.iter().find(|v| v["style"] == "photo_story").unwrap();
+    let seq = s.project.sequence(filmcraft_project::ItemId(story["sequence"].as_u64().unwrap())).unwrap();
+    let animated = seq.video_tracks[0].items.iter().filter(|it| it.effect("motion").is_some_and(|m| m.params.values().any(|p| p.keyframes.len() >= 2))).count();
+    assert!(animated >= 3, "{animated} animated photos: {story}");
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.project.sequences().count(), before, "one undo takes all of them away");
+}
+
+#[test]
+fn vertical_videos_refuse_a_bad_count_or_style_without_touching_the_project() {
+    let (mut s, items) = clips_and_photos("ai-reels-bad");
+    let before = s.project.sequences().count();
+    assert!(s.execute("ai.generateReels", json!({"items": items, "count": 0, "wait": true})).is_err());
+    assert!(s.execute("ai.generateReels", json!({"items": items, "styles": ["no-such-style"], "wait": true})).is_err());
+    assert_eq!(s.project.sequences().count(), before);
+}

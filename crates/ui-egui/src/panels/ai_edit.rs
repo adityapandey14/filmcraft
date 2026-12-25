@@ -1,12 +1,13 @@
 //! Sequence ▸ AI Auto Edit: the AI Auto Edit… dialog (the kind of video to post, styles and their
-//! mix, planner, title and instructions, music, stickers and the upload kit) and the AI Providers… dialog (API keys, models, server
-//! addresses, music and sticker folders). Both only gather values: the engine commands
-//! `ai.autoEdit`, `ai.setProvider` and `ai.setLibrary` do the work, so the CLI and agents can do
-//! everything the dialogs do.
+//! mix, planner, title and instructions, music, stickers and the upload kit), the Generate Vertical
+//! Videos… dialog (the videos and photos to use, how many vertical videos and of which kinds) and
+//! the AI Providers… dialog (API keys, models, server addresses, music and sticker folders). They
+//! only gather values: the engine commands `ai.autoEdit`, `ai.generateReels`, `ai.setProvider` and
+//! `ai.setLibrary` do the work, so the CLI and agents can do everything the dialogs do.
 //!
-//! Automation keys: `aiAutoEdit.*` and `aiProviders.*`, with `.ok` and `.cancel`.
+//! Automation keys: `aiAutoEdit.*`, `aiReels.*` and `aiProviders.*`, with `.ok` and `.cancel`.
 
-use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::Label;
 use craft::ui::value_drag::SliderScale;
 use serde_json::{Value, json};
@@ -177,6 +178,127 @@ pub fn open_auto_edit(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Val
         ParamDialog::new("aiAutoEdit", tl!("AI Auto Edit"), rows).accent_ok(true)
     });
     command_forms::open(app, ctx, form, Box::new(AutoEditOwner))
+}
+
+struct ReelsOwner {
+    styles: Vec<String>,
+}
+
+impl FormOwner for ReelsOwner {
+    fn accept(&mut self, app: &mut FilmcraftApp, ctx: &egui::Context, result: &ParamResult) -> Accepted {
+        let f = &result.fields;
+        let paths: Vec<String> =
+            f.list("media").map(|l| l.iter().filter_map(|v| if let FieldValue::Text(t) = v { Some(t.clone()) } else { None }).collect()).unwrap_or_default();
+        let styles: Vec<&String> = self.styles.iter().filter(|id| f.bool(&format!("style_{id}")).unwrap_or(true)).collect();
+        if styles.is_empty() {
+            return Accepted::Refused(tl!("Choose at least one kind of video").to_string());
+        }
+        let mut p = json!({
+            "count": f.number("count").unwrap_or(5.0).clamp(1.0, 12.0) as u64,
+            "styles": styles,
+            "music": f.bool("music").unwrap_or(true),
+            "variation": f.number("variation").unwrap_or(0.0).max(0.0) as u64,
+            "export": f.bool("export").unwrap_or(false),
+            "scale": if f.text("size") == Some("half") { 0.5 } else { 1.0 },
+        });
+        if !paths.is_empty() {
+            p["paths"] = json!(paths);
+        }
+        if let Some(secs) = f.text("seconds").and_then(|x| x.parse::<f64>().ok()) {
+            p["seconds"] = json!(secs);
+        }
+        if let Some(t) = f.text("title").map(str::trim).filter(|t| !t.is_empty()) {
+            p["title"] = json!(t);
+        }
+        match app.session.execute("ai.generateReels", p) {
+            Ok(_) => {
+                result.remember(ctx);
+                app.ui.status = tl!("Generating vertical videos: each opens as its own sequence when they are ready (Jobs shows the progress)").to_string();
+                Accepted::Close
+            }
+            Err(e) => Accepted::Refused(e.to_string()),
+        }
+    }
+}
+
+/// Open Generate Vertical Videos….
+pub fn open_reels(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String> {
+    let info = app.session.execute("ai.reelStyles", json!({})).map_err(|e| e.to_string())?;
+    let styles: Vec<(String, String, String, String)> = info["styles"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|s| {
+                    let text = |k: &str| s[k].as_str().unwrap_or_default().to_string();
+                    (text("id"), text("name"), text("description"), text("needs"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let ids: Vec<String> = styles.iter().map(|s| s.0.clone()).collect();
+    let form = HostedParamDialog::new(ctx, "aiReels", DialogFields::new(), move |_| {
+        let mut rows = vec![
+            Param::section(tl!("Videos and Photos")),
+            Param::files("media", tl!("Videos and Photos")).tooltip(tl!(
+                "Add the videos and photos to make the vertical videos from. Leave the list empty to use what is selected in the Project panel, or else every video and photo in the project"
+            )),
+            Param::section(tl!("Vertical Videos to Make")),
+            Param::new("count", tl!("How Many"), ParamKind::int(Some(1), Some(12), 5)).tooltip(tl!("Each one is a separate 9:16 video in its own sequence; the kinds below take turns")),
+            Param::new(
+                "seconds",
+                tl!("Length"),
+                ParamKind::choice(
+                    vec![
+                        ("style".into(), tl!("As each kind of video says").into()),
+                        ("10".into(), tl!("About 10 seconds").into()),
+                        ("15".into(), tl!("About 15 seconds").into()),
+                        ("20".into(), tl!("About 20 seconds").into()),
+                        ("30".into(), tl!("About 30 seconds").into()),
+                        ("45".into(), tl!("About 45 seconds").into()),
+                        ("60".into(), tl!("About 60 seconds").into()),
+                    ],
+                    Some("style".into()),
+                ),
+            ),
+            Param::section(tl!("Kinds of Video")),
+        ];
+        for (id, name, description, needs) in &styles {
+            let tip = match needs.as_str() {
+                "photos" => format!("{description} ({})", tl!("needs photos")),
+                "speech" => format!("{description} ({})", tl!("needs clips with speech")),
+                _ => description.clone(),
+            };
+            rows.push(Param::new(format!("style_{id}"), name.clone(), ParamKind::bool(true)).tooltip(tip));
+        }
+        rows.push(Param::section(tl!("Extras")));
+        rows.push(
+            Param::new("title", tl!("Opening Text"), ParamKind::text(""))
+                .not_remembered()
+                .tooltip(tl!("Text over the first seconds of every video; leave empty for none")),
+        );
+        rows.push(
+            Param::new("music", tl!("Music cut to the beat"), ParamKind::bool(true))
+                .tooltip(tl!("Music FilmCraft makes itself (free to use); the pictures change on its beats")),
+        );
+        rows.push(
+            Param::new("variation", tl!("Variation"), ParamKind::int(Some(0), Some(999), 0))
+                .tooltip(tl!("Change it for other picks and other music from the same videos and photos")),
+        );
+        rows.push(
+            Param::new("export", tl!("Also save each as an MP4"), ParamKind::bool(false))
+                .tooltip(tl!("In a Vertical Videos folder beside the project, else in FilmCraft's data folder")),
+        );
+        rows.push(
+            Param::new(
+                "size",
+                tl!("MP4 Size"),
+                ParamKind::choice(vec![("full".into(), tl!("1080 × 1920").into()), ("half".into(), tl!("540 × 960 (faster)").into())], Some("full".into())),
+            )
+            .enabled_when_in("export", [FieldValue::Bool(true)]),
+        );
+        ParamDialog::new("aiReels", tl!("Generate Vertical Videos"), rows).accent_ok(true)
+    });
+    command_forms::open(app, ctx, form, Box::new(ReelsOwner { styles: ids }))
 }
 
 struct ProvidersOwner;

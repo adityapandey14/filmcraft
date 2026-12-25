@@ -252,6 +252,18 @@ fn render_loop(m: &Mood, bars: usize, seed: u32) -> Vec<f32> {
     buf
 }
 
+/// Beats per minute of the music generated for `mood_name`: its beats fall every `60 / bpm`
+/// seconds from the start of the file, so pictures can change on them.
+pub fn bpm(mood_name: &str) -> f64 {
+    f64::from(mood(mood_name).bpm)
+}
+
+/// Seconds of the quiet opening of a generated piece: its first two bars have no drums. Starting
+/// the music this far in begins on the full beat; the beats stay on the same grid.
+pub fn intro_seconds(mood_name: &str) -> f64 {
+    2.0 * 4.0 * 60.0 / bpm(mood_name)
+}
+
 /// The moods the generator knows (see [`crate::plan::MOODS`]).
 pub fn moods() -> &'static [&'static str] {
     crate::plan::MOODS

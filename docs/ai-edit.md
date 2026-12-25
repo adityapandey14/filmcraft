@@ -86,6 +86,23 @@ FilmCraft never uploads anything: you post the video and paste the kit yourself.
 
 Sources for the posting rules: YouTube Help pages on recommended upload encoding settings, video chapters, custom thumbnails, three-minute Shorts, end screens, editing video settings (title and description limits) and supported subtitle files.
 
+## Generate Vertical Videos
+
+Sequence ▸ AI Auto Edit ▸ Generate Vertical Videos… (`ai.generateReels`) turns one batch of videos and photos into several short 9:16 videos of different kinds, each in its own sequence, all in one undo step. Add the files in the dialog (or select them in the Project panel), pick how many videos, their length and which kinds take turns:
+
+| Kind | What it does |
+|---|---|
+| Best Moments | The strongest moments, the best one first as the hook, the others in the order they happened, a cut every two beats, the best moment again in slow motion at the end. |
+| Beat Montage | Videos and photos cut on every beat of upbeat music: four quick cuts as the hook, then every two beats, photos pushed in, a whip on the bar now and then. |
+| Photo Story | The photos as a slideshow that moves: each one slowly pushed in or panned across toward its subject, soft dissolves, calm music, a warm look. Needs photos. |
+| Mini Vlog | Whole sentences in the order they were said, the most catching line first, captions all the way, photos and quiet shots between lines, music low under the speech. Needs speech (a transcript; clips are transcribed first when speech-to-text is available). |
+| Quick Cuts | Short and fast on driving music: eight cuts on the beat as the hook, punch-ins, moving shots sped up. |
+| Cinematic | The most beautiful steady shots in order, a cut every bar, slow motion (optical flow) and slow camera pushes, dissolves, a teal and orange grade, epic music. |
+
+How it edits: the music is FilmCraft's own, generated per video, so its tempo is known and every cut of a music-led video lands on a beat; it starts on the full beat and fades at the end. Shots are looked at again ten times a second so no piece crosses a cut; empty pictures (a bare wall, a table with nothing on it), talk to camera in silent montages and shots that look alike are avoided; a video spreads over the clips, and later videos of a batch pick other moments and open on other shots. The 9:16 crop is placed on the subject of each shot and photo (texture, colour, skin tones and movement); photos always move. Captions are big, bold and outlined, above where the apps put their buttons, and go into the picture when a video is saved as an MP4 (`export`). With too little material a video gets shorter instead of repeating itself.
+
+Limits: it does not recognise faces or objects (the subject is found from how the picture looks), it can't tell a title card in the footage from a shot, it uses FilmCraft's own music only (not the music folder) and it makes no upload kit.
+
 ## Apple on-device model
 
 The helper in `tools/apple-ai-helper` is a small Swift command line program, because Apple's Foundation Models and Vision frameworks have no Rust bindings. It is optional and separate from the Rust app (a departure from the Rust-only rule, kept outside the workspace). Build it on the Mac as its README says and put `filmcraft-apple-ai` on your `PATH`, in `~/.local/bin`, or beside the FilmCraft executable. AI Providers… shows whether it was found and whether Apple Intelligence is ready.
@@ -99,6 +116,8 @@ ai.videoTypes {}
 ai.uploadKit {"videoType":"short","folder":"~/Desktop/Goa kit"}
 ai.providers {"check":true}
 ai.generateMusic {"mood":"chill","seconds":45}
+ai.reelStyles {}
+ai.generateReels {"paths":["~/Trip/a.mp4","~/Trip/b.jpg"],"count":5,"styles":["highlights","beat_montage","photo_story"],"seconds":20,"title":"Goa trip","export":true,"wait":true}
 ```
 
 Without `wait`, `ai.autoEdit` returns a job and the edit is built when it finishes.

@@ -109,6 +109,8 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
             true,
         ),
         spec("ai.lastResult", "Last AI Auto Edit", &[], "{}", last_result, false),
+        reels::command(),
+        spec("ai.reelStyles", "Vertical Video Styles", &[], "{}", reels::list_styles, false),
         spec("ai.videoTypes", "AI Video Types", &[], "{}", list_video_types, false),
         spec(
             "ai.uploadKit",
@@ -430,7 +432,7 @@ pub struct PendingAi {
     /// Waiting for this transcription job before the analysis starts.
     pub transcribing: Option<u64>,
     pub request: AutoRequest,
-    pub result: Arc<Mutex<Option<std::result::Result<Planned, String>>>>,
+    pub result: Arc<Mutex<Option<std::result::Result<Output, String>>>>,
     pub epoch: u64,
     pub started: bool,
 }
@@ -458,9 +460,19 @@ pub struct AutoRequest {
     pub upload_kit: bool,
     pub kit_folder: Option<String>,
     pub thumbnails: usize,
+    /// A batch of vertical videos instead of one edit (`ai.generateReels`).
+    pub reels: Option<reels::ReelJob>,
 }
 
 /// What the job found and planned.
+pub enum Output {
+    /// An auto edit.
+    Edit(Box<Planned>),
+    /// A batch of vertical videos (`ai.generateReels`).
+    Reels(Box<reels::PlannedReels>),
+}
+
+/// What the analysis and the planner made of an auto edit, ready to build.
 pub struct Planned {
     pub ctx: VideoContext,
     pub style: StyleParams,
@@ -519,7 +531,7 @@ fn auto_edit(s: &mut Session, p: &Value) -> Result<Value> {
     if items.is_empty() {
         return Err(EngineError::Other("there is no video to edit: import clips first, or select them in the Project panel".into()));
     }
-    let mut req = AutoRequest {
+    let req = AutoRequest {
         items,
         style,
         provider,
@@ -545,9 +557,15 @@ fn auto_edit(s: &mut Session, p: &Value) -> Result<Value> {
         video_type,
         kit_folder: str_p(p, "kitFolder").map(str::trim).filter(|f| !f.is_empty()).map(str::to_string),
         thumbnails: u64_p(p, "thumbnails").unwrap_or(3).min(10) as usize,
+        reels: None,
     };
     let wait = bool_p(p, "wait").unwrap_or(false) || cfg!(target_arch = "wasm32");
+    launch(s, req, bool_p(p, "transcribe").unwrap_or(true), wait, "AI Auto Edit")
+}
 
+/// Start the job of a request: transcribe what has no transcript yet, then analyse and plan in
+/// the background (or now, with `wait`); [`poll`] builds the result.
+fn launch(s: &mut Session, mut req: AutoRequest, transcribe: bool, wait: bool, title: &str) -> Result<Value> {
     // speech first: the transcript tells the planner what is said, where to cut and what music fits
     let mut transcribing = None;
     let need: Vec<u64> = req
@@ -556,7 +574,7 @@ fn auto_edit(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|i| s.project.item(**i).is_some_and(|it| it.has_audio()) && !s.project.transcripts.contains_key(&media_root(s, **i)))
         .map(|i| i.0)
         .collect();
-    if bool_p(p, "transcribe").unwrap_or(true) && !need.is_empty() {
+    if transcribe && !need.is_empty() {
         match crate::transcript::can_transcribe(s) {
             Ok(()) => match s.execute("transcript.generate", json!({"items": need, "wait": wait})) {
                 Ok(v) => transcribing = v.get("job").and_then(Value::as_u64),
@@ -566,8 +584,10 @@ fn auto_edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
 
+    let req_is_reels = req.reels.is_some();
     let id = s.next_job_id();
-    let job = crate::Job::new(id, format!("AI Auto Edit ({})", req.provider.name), crate::JobKind::Other);
+    let name = if req.reels.is_some() { title.to_string() } else { format!("{title} ({})", req.provider.name) };
+    let job = crate::Job::new(id, name, crate::JobKind::Other);
     *lock(&job.progress.status) = if transcribing.is_some() { "Waiting for the transcript…".into() } else { "Starting…".into() };
     s.jobs.push(job);
     s.ai_jobs.push(PendingAi { job: id, transcribing, request: req, result: Arc::default(), epoch: s.document_epoch, started: false });
@@ -593,7 +613,12 @@ fn auto_edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
         return Ok(s.ai_last.clone().unwrap_or_else(|| json!({"job": id})));
     }
-    Ok(json!({"job": id, "transcribing": transcribing, "note": "the edit is built in a new sequence when the job finishes; ai.lastResult tells what was done"}))
+    let note = if req_is_reels {
+        "the videos are built in new sequences when the job finishes; ai.lastResult tells what was done"
+    } else {
+        "the edit is built in a new sequence when the job finishes; ai.lastResult tells what was done"
+    };
+    Ok(json!({"job": id, "transcribing": transcribing, "note": note}))
 }
 
 /// The media items to edit.
@@ -721,7 +746,8 @@ fn start_analysis(s: &mut Session, i: usize, wait: bool) -> Result<()> {
             offset,
         ));
     }
-    if work.is_empty() {
+    let photos = req.reels.as_ref().map(|r| reels::photo_work(s, r)).unwrap_or_default();
+    if work.is_empty() && photos.is_empty() {
         let msg = "none of the clips could be opened".to_string();
         if let Some(j) = s.jobs.iter().find(|j| j.id == id) {
             crate::export_tools::fail_job(&j.progress, &j.result, msg.clone());
@@ -733,15 +759,16 @@ fn start_analysis(s: &mut Session, i: usize, wait: bool) -> Result<()> {
     let (guard_prog, guard_res) = (prog.clone(), res.clone());
     let total: f64 = work.iter().map(|w| w.0.seconds).sum();
     let rate = (MAX_SAMPLES / total.max(1.0)).clamp(0.5, 4.0);
-    let samples: u64 = work.iter().map(|w| (w.0.seconds * rate).ceil() as u64).sum();
+    let samples: u64 = work.iter().map(|w| (w.0.seconds * rate).ceil() as u64).sum::<u64>() + photos.len() as u64;
     prog.total.store(samples + 10, std::sync::atomic::Ordering::Relaxed);
     let run = move || {
         use std::sync::atomic::Ordering;
         let t0 = web_time::Instant::now();
-        let r = run_job(&req, work, rate, &prog);
+        let r = run_job(&req, work, photos, rate, &prog);
         let secs = t0.elapsed().as_secs_f64();
         *lock(&prog.status) = match &r {
-            Ok(p) => format!("Planned {} piece(s) with {}", p.outcome.plan.segments.len(), p.outcome.planned_by),
+            Ok(Output::Edit(p)) => format!("Planned {} piece(s) with {}", p.outcome.plan.segments.len(), p.outcome.planned_by),
+            Ok(Output::Reels(r)) => format!("Planned {} video(s)", r.plans.len()),
             Err(e) => e.clone(),
         };
         let report = match &r {
@@ -765,7 +792,13 @@ fn stopped(prog: &filmcraft_export::Progress) -> bool {
     prog.cancel.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-fn run_job(req: &AutoRequest, work: Vec<(Work, f64)>, rate: f64, prog: &filmcraft_export::Progress) -> std::result::Result<Planned, String> {
+fn run_job(
+    req: &AutoRequest,
+    work: Vec<(Work, f64)>,
+    photos: Vec<reels::PhotoWork>,
+    rate: f64,
+    prog: &filmcraft_export::Progress,
+) -> std::result::Result<Output, String> {
     use std::sync::atomic::Ordering;
     let mut ctx = VideoContext::default();
     let mut stills: Vec<(String, image::RgbaImage)> = Vec::new();
@@ -790,6 +823,9 @@ fn run_job(req: &AutoRequest, work: Vec<(Work, f64)>, rate: f64, prog: &filmcraf
         if let Some(sh) = ctx.clips.iter_mut().flat_map(|c| c.shots.iter_mut()).find(|s| s.id == shot_id) {
             sh.labels = l;
         }
+    }
+    if let Some(job) = &req.reels {
+        return reels::plan_job(job, ctx, &work, photos, warnings, prog, &mut done).map(|r| Output::Reels(Box::new(r)));
     }
     // the user's libraries
     let library_music = folder_files(req.music_folder.as_deref(), AUDIO_EXT, 200);
@@ -921,7 +957,7 @@ fn run_job(req: &AutoRequest, work: Vec<(Work, f64)>, rate: f64, prog: &filmcraf
     });
     done += 5;
     prog.done.store(done, Ordering::Relaxed);
-    Ok(Planned { ctx, style, style_name, outcome, music_files, library_music, library_stickers, warnings, kit })
+    Ok(Output::Edit(Box::new(Planned { ctx, style, style_name, outcome, music_files, library_music, library_stickers, warnings, kit })))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1002,7 +1038,7 @@ fn measure(rgba: &[u8], prev: Option<&[f32]>) -> (Sample, Vec<f32>) {
     let n = rgba.len() / 4;
     let mut luma = Vec::with_capacity(n);
     let (mut sum, mut rg_s, mut yb_s, mut rg_q, mut yb_q) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         let (r, g, b) = (f64::from(px[0]), f64::from(px[1]), f64::from(px[2]));
         let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
         luma.push(y as f32);
@@ -1311,9 +1347,18 @@ pub fn poll(s: &mut Session) {
             continue;
         }
         let planned = match result {
-            Ok(p) => p,
+            Ok(Output::Edit(p)) => p,
+            Ok(Output::Reels(r)) => {
+                if pj.epoch != s.document_epoch {
+                    s.error_toast(reels::CMD, "Generate Vertical Videos: the project was replaced; nothing was changed");
+                    continue;
+                }
+                reels::finish(s, id, &pj.request, &r);
+                continue;
+            }
             Err(e) => {
-                s.error_toast(CMD, format!("AI Auto Edit: {e}"));
+                let what = if pj.request.reels.is_some() { "Generate Vertical Videos" } else { "AI Auto Edit" };
+                s.error_toast(CMD, format!("{what}: {e}"));
                 continue;
             }
         };
@@ -1321,6 +1366,7 @@ pub fn poll(s: &mut Session) {
             s.error_toast(CMD, "AI Auto Edit: the project was replaced; nothing was changed");
             continue;
         }
+        let planned = *planned;
         match s.edit_group("AI Auto Edit", |s| apply_plan(s, &pj.request, &planned)) {
             Ok(v) => {
                 let msg = format!(
@@ -2121,6 +2167,8 @@ fn write_kit(s: &mut Session, src: &KitSource) -> Result<Value> {
     out["warnings"] = json!(warnings);
     Ok(out)
 }
+
+mod reels;
 
 #[cfg(test)]
 mod tests;

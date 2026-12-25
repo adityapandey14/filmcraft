@@ -1279,6 +1279,9 @@ fn route_command(
         "ai.autoEdit" if menu && params.as_object().is_none_or(|m| m.is_empty()) => {
             return crate::panels::ai_edit::open_auto_edit(app, ctx);
         }
+        "ai.generateReels" if menu && params.as_object().is_none_or(|m| m.is_empty()) => {
+            return crate::panels::ai_edit::open_reels(app, ctx);
+        }
         "ai.setProvider" if menu && params.as_object().is_none_or(|m| m.is_empty()) => {
             return crate::panels::ai_edit::open_providers(app, ctx);
         }
