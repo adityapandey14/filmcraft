@@ -161,3 +161,36 @@ fn vertical_videos_refuse_a_bad_count_or_style_without_touching_the_project() {
     assert!(s.execute("ai.generateReels", json!({"items": items, "styles": ["no-such-style"], "wait": true})).is_err());
     assert_eq!(s.project.sequences().count(), before);
 }
+
+#[test]
+fn match_reference_edits_the_footage_in_the_references_shape_and_shots() {
+    let dir = tmp_dir("ai-match-reference");
+    let (a, b, reference) = (dir.join("a.mov"), dir.join("b.mov"), dir.join("reference.mov"));
+    make_movie(&a, DemoScene::OceanSunset, 160, 90, 96);
+    make_movie(&b, DemoScene::CityNight, 160, 90, 96);
+    // a vertical reference: a second of one picture, black, then another second
+    make_movie_with_black(&reference, DemoScene::Aurora, 90, 160, &[(0, 24), (36, 24)]);
+    let (mut s, items, _) = session_with(&[&a, &b]);
+    let items: Vec<u64> = items.iter().map(|i| i.0).collect();
+    let r = s
+        .execute("ai.matchReference", json!({"reference": reference.to_string_lossy(), "items": items, "transcribe": false, "wait": true}))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let shots = r["reference"]["profile"]["shots"].as_array().map_or(0, Vec::len);
+    assert!(shots >= 2, "the cut to black and back is found: {r}");
+    let video = &r["videos"][0];
+    assert_eq!(video["pieces"].as_u64(), Some(shots as u64), "one piece per reference shot: {r}");
+    let seq = s.active_sequence().unwrap();
+    assert!(seq.settings.height > seq.settings.width, "wide footage in the vertical reference's shape: {r}");
+    // the reference itself is not cut into the video
+    let reference_item = r["reference"]["item"].as_u64().unwrap();
+    assert!(seq.video_tracks.iter().flat_map(|t| t.items.iter()).all(|c| c.item.0 != reference_item), "{r}");
+}
+
+#[test]
+fn match_reference_wants_exactly_one_reference() {
+    let (mut s, items) = two_clips("ai-match-reference-bad");
+    let before = s.project.sequences().count();
+    assert!(s.execute("ai.matchReference", json!({"items": items, "wait": true})).is_err());
+    assert!(s.execute("ai.matchReference", json!({"items": items, "referenceItem": items[0], "url": "https://example.com/a.mp4", "wait": true})).is_err());
+    assert_eq!(s.project.sequences().count(), before);
+}

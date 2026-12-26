@@ -393,6 +393,13 @@ pub struct Piece {
     pub sound: bool,
     /// Why it is there (`hook`, `replay`, `line`, `b-roll`…).
     pub role: String,
+    /// Turn of the picture at the start and at the end of the piece, degrees clockwise.
+    #[serde(default, skip_serializing_if = "is_level")]
+    pub roll: (f64, f64),
+}
+
+fn is_level(roll: &(f64, f64)) -> bool {
+    roll.0 == 0.0 && roll.1 == 0.0
 }
 
 impl Piece {
@@ -443,9 +450,20 @@ pub struct ReelPlan {
     /// What the planner could not do as the style says.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// Frame size when it isn't the reels' 9:16 ([`WIDTH`] × [`HEIGHT`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<(u32, u32)>,
+    /// Exposure, temperature and tint on top of the look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grade: Option<crate::reference::Grade>,
 }
 
 impl ReelPlan {
+    /// The frame to build in.
+    pub fn frame(&self) -> (u32, u32) {
+        self.frame.unwrap_or((WIDTH, HEIGHT))
+    }
+
     pub fn seconds(&self) -> f64 {
         self.pieces.iter().map(|p| p.seconds).sum()
     }
@@ -921,6 +939,8 @@ fn plan_beats(style: &ReelStyle, req: &ReelRequest, units: &[Unit], uses: &mut B
         vignette: style.vignette,
         transition_frames: style.transition_frames,
         notes,
+        frame: None,
+        grade: None,
     })
 }
 
@@ -1036,7 +1056,7 @@ fn make_piece(style: &ReelStyle, u: &Unit, at: Slot, speed: f64, role: &str, see
         && i % style.transition_every == 0
         && (style.transition_every == 1 || beat_at.is_multiple_of(4)))
     .then(|| style.transition.to_string());
-    Piece { source, seconds: secs, speed, from, to, transition, sound: style.footage_db.is_some() && !u.is_photo(), role: role.to_string() }
+    Piece { source, seconds: secs, speed, from, to, transition, sound: style.footage_db.is_some() && !u.is_photo(), role: role.to_string(), roll: (0.0, 0.0) }
 }
 
 /// The framing and camera move of a piece. Photos wider than the frame pan across toward their
@@ -1229,6 +1249,7 @@ fn plan_story(style: &ReelStyle, req: &ReelRequest, input: &ReelInput, units: &[
             transition: None,
             sound: true,
             role: if j == 0 && hook.is_some() { "hook".into() } else { "line".into() },
+            roll: (0.0, 0.0),
         });
         speech_secs += b - a;
         last_clip = Some(*c);
@@ -1269,6 +1290,8 @@ fn plan_story(style: &ReelStyle, req: &ReelRequest, input: &ReelInput, units: &[
         vignette: style.vignette,
         transition_frames: style.transition_frames,
         notes: Vec::new(),
+        frame: None,
+        grade: None,
     })
 }
 

@@ -1,11 +1,14 @@
 //! Sequence ▸ AI Auto Edit: the AI Auto Edit… dialog (the kind of video to post, styles and their
 //! mix, planner, title and instructions, music, stickers and the upload kit), the Generate Vertical
-//! Videos… dialog (the videos and photos to use, how many vertical videos and of which kinds) and
-//! the AI Providers… dialog (API keys, models, server addresses, music and sticker folders). They
-//! only gather values: the engine commands `ai.autoEdit`, `ai.generateReels`, `ai.setProvider` and
-//! `ai.setLibrary` do the work, so the CLI and agents can do everything the dialogs do.
+//! Videos… dialog (the videos and photos to use, how many vertical videos and of which kinds), the
+//! Match a Reference Video… dialog (the reference file or link, the videos to edit, length and
+//! sound) and the AI Providers… dialog (API keys, models, server addresses, music and sticker
+//! folders). They only gather values: the engine commands `ai.autoEdit`, `ai.generateReels`,
+//! `ai.matchReference`, `ai.setProvider` and `ai.setLibrary` do the work, so the CLI and agents can
+//! do everything the dialogs do.
 //!
-//! Automation keys: `aiAutoEdit.*`, `aiReels.*` and `aiProviders.*`, with `.ok` and `.cancel`.
+//! Automation keys: `aiAutoEdit.*`, `aiReels.*`, `aiMatch.*` and `aiProviders.*`, with `.ok` and
+//! `.cancel`.
 
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::Label;
@@ -299,6 +302,105 @@ pub fn open_reels(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, 
         ParamDialog::new("aiReels", tl!("Generate Vertical Videos"), rows).accent_ok(true)
     });
     command_forms::open(app, ctx, form, Box::new(ReelsOwner { styles: ids }))
+}
+
+struct MatchOwner;
+
+impl FormOwner for MatchOwner {
+    fn accept(&mut self, app: &mut FilmcraftApp, ctx: &egui::Context, result: &ParamResult) -> Accepted {
+        let f = &result.fields;
+        let files = |key: &str| -> Vec<String> {
+            f.list(key).map(|l| l.iter().filter_map(|v| if let FieldValue::Text(t) = v { Some(t.clone()) } else { None }).collect()).unwrap_or_default()
+        };
+        let reference = files("reference");
+        let link = f.text("link").map(str::trim).filter(|t| !t.is_empty());
+        let mut p = json!({
+            "sound": f.text("sound").unwrap_or("mine"),
+            "export": f.bool("export").unwrap_or(false),
+            "scale": if f.text("size") == Some("half") { 0.5 } else { 1.0 },
+        });
+        match (reference.first(), link) {
+            (Some(_), Some(_)) => return Accepted::Refused(tl!("Choose a reference file or paste a link, not both").to_string()),
+            (Some(r), None) => p["reference"] = json!(r),
+            (None, Some(l)) => p["url"] = json!(l),
+            (None, None) => return Accepted::Refused(tl!("Choose the reference video, or paste a link to it").to_string()),
+        }
+        let videos = files("media");
+        if !videos.is_empty() {
+            p["paths"] = json!(videos);
+        }
+        if let Some(secs) = f.text("seconds").and_then(|x| x.parse::<f64>().ok()) {
+            p["seconds"] = json!(secs);
+        }
+        if let Some(t) = f.text("title").map(str::trim).filter(|t| !t.is_empty()) {
+            p["title"] = json!(t);
+        }
+        match app.session.execute("ai.matchReference", p) {
+            Ok(_) => {
+                result.remember(ctx);
+                app.ui.status = tl!("Matching the reference: the video opens as its own sequence when it is ready (Jobs shows the progress)").to_string();
+                Accepted::Close
+            }
+            Err(e) => Accepted::Refused(e.to_string()),
+        }
+    }
+}
+
+/// Open Match a Reference Video….
+pub fn open_match(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String> {
+    let form = HostedParamDialog::new(ctx, "aiMatch", DialogFields::new(), |_| {
+        let rows = vec![
+            Param::section(tl!("Reference")),
+            Param::files("reference", tl!("Reference Video")).not_remembered().tooltip(tl!(
+                "The video whose editing to copy: its shape, the length of every shot, how the shots change, the camera moves and the colour"
+            )),
+            Param::new("link", tl!("Or a Link to It"), ParamKind::text("")).not_remembered().tooltip(tl!(
+                "A link to a video file, or to a page on a video site (pages need the free yt-dlp tool). Videos a site shows only to signed-in viewers can't be fetched: save them and choose the file"
+            )),
+            Param::section(tl!("Your Videos")),
+            Param::files("media", tl!("Videos to Edit"))
+                .not_remembered()
+                .tooltip(tl!("Leave the list empty to use the videos selected in the Project panel, or else every video in the project but the reference")),
+            Param::section(tl!("The Video")),
+            Param::new(
+                "seconds",
+                tl!("Length"),
+                ParamKind::choice(
+                    vec![
+                        ("reference".into(), tl!("As long as the reference").into()),
+                        ("10".into(), tl!("About 10 seconds").into()),
+                        ("15".into(), tl!("About 15 seconds").into()),
+                        ("30".into(), tl!("About 30 seconds").into()),
+                        ("60".into(), tl!("About 60 seconds").into()),
+                    ],
+                    Some("reference".into()),
+                ),
+            ),
+            Param::new(
+                "sound",
+                tl!("Sound"),
+                ParamKind::choice(
+                    vec![
+                        ("mine".into(), tl!("My videos' own sound").into()),
+                        ("reference".into(), tl!("The reference's sound").into()),
+                        ("none".into(), tl!("No sound").into()),
+                    ],
+                    Some("mine".into()),
+                ),
+            ),
+            Param::new("title", tl!("Opening Text"), ParamKind::text("")).not_remembered().tooltip(tl!("Text over the first seconds; leave empty for none")),
+            Param::new("export", tl!("Also save it as an MP4"), ParamKind::bool(false))
+                .tooltip(tl!("In a Matched Videos folder beside the project, else in FilmCraft's data folder")),
+            Param::new(
+                "size",
+                tl!("MP4 Size"),
+                ParamKind::choice(vec![("full".into(), tl!("Full size").into()), ("half".into(), tl!("Half size (faster)").into())], Some("full".into())),
+            )
+            .enabled_when_in("export", [FieldValue::Bool(true)]),
+        ];
+        ParamDialog::new("aiMatch", tl!("Match a Reference Video"), rows).accent_ok(true)
+    });
+    command_forms::open(app, ctx, form, Box::new(MatchOwner))
 }
 
 struct ProvidersOwner;

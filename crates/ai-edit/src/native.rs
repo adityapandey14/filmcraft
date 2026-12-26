@@ -190,3 +190,138 @@ pub fn apple_classify(images: &[PathBuf]) -> Result<Vec<Vec<String>>> {
         .unwrap_or_default();
     Ok(labels)
 }
+
+// ------------------------------------------------------------------------------- Video links
+
+/// Largest video a link may bring in.
+const MAX_VIDEO_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Name of the free downloader FilmCraft uses for pages that hold a video, when it is installed.
+pub const PAGE_DOWNLOADER: &str = "yt-dlp";
+/// File endings of videos a link can point straight at.
+const VIDEO_EXT: &[&str] = &["mp4", "mov", "m4v", "webm", "mkv", "avi"];
+
+/// Where the page downloader is, if installed: `FILMCRAFT_YT_DLP`, then `~/.local/bin`, Homebrew and `PATH`.
+pub fn page_downloader() -> Option<PathBuf> {
+    let exe = if cfg!(windows) { format!("{PAGE_DOWNLOADER}.exe") } else { PAGE_DOWNLOADER.to_string() };
+    let mut places: Vec<PathBuf> = Vec::new();
+    if let Some(p) = std::env::var_os("FILMCRAFT_YT_DLP").filter(|v| !v.is_empty()) {
+        places.push(PathBuf::from(p));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        places.push(PathBuf::from(home).join(".local/bin").join(&exe));
+    }
+    places.push(PathBuf::from("/opt/homebrew/bin").join(&exe));
+    places.push(PathBuf::from("/usr/local/bin").join(&exe));
+    if let Some(path) = std::env::var_os("PATH") {
+        places.extend(std::env::split_paths(&path).map(|d| d.join(&exe)));
+    }
+    places.into_iter().find(|p| p.is_file())
+}
+
+/// Bring the video a link points at into `dir` and return its path. A link straight to a video
+/// file is downloaded as it is; a page that holds a video (a post on a video site) goes through
+/// the page downloader when it is installed. Nothing is signed in to: a video that only shows to
+/// a signed-in viewer can't be fetched, and the error says to save it and choose the file.
+pub fn fetch_video(url: &str, dir: &Path) -> std::result::Result<PathBuf, String> {
+    let url = url.trim();
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return Err("the link has to start with https:// or http://".into());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path_part = lower.split(['?', '#']).next().unwrap_or_default();
+    let ext = path_part.rsplit('/').next().and_then(|f| f.rsplit_once('.')).map(|(_, e)| e.to_string()).unwrap_or_default();
+    let mut resp = agent().get(url).call().map_err(|e| describe(url, &e))?;
+    let status = resp.status().as_u16();
+    let kind = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_ascii_lowercase();
+    let is_video = kind.starts_with("video/") || (VIDEO_EXT.contains(&ext.as_str()) && (kind.is_empty() || kind.starts_with("application/octet-stream")));
+    if (200..300).contains(&status) && is_video {
+        let ext = if VIDEO_EXT.contains(&ext.as_str()) {
+            ext
+        } else {
+            kind.trim_start_matches("video/").split(';').next().map(|e| if e == "quicktime" { "mov" } else { e }).unwrap_or("mp4").to_string()
+        };
+        let path = unique_path(dir, &link_name(url), &ext);
+        let mut reader = resp.body_mut().with_config().limit(MAX_VIDEO_BYTES).reader();
+        let mut file = std::fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Err(e) = std::io::copy(&mut reader, &mut file) {
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("{}: the download stopped: {e}", host(url)));
+        }
+        return Ok(path);
+    }
+    drop(resp);
+    // a page: the downloader knows how to find the video in it
+    let Some(tool) = page_downloader() else {
+        return Err(format!(
+            "{} is a page, not a video file. To take videos from pages like this one FilmCraft uses the free {PAGE_DOWNLOADER} tool, which isn't installed. Install it, or save the video and choose the file",
+            host(url)
+        ));
+    };
+    let stem = unique_path(dir, &link_name(url), "x").with_extension("");
+    let template = format!("{}.%(ext)s", stem.to_string_lossy());
+    // a single file with picture and sound together, so no merging tool is needed; analysis needs no more than 1080p
+    let out = Command::new(&tool)
+        .args([
+            "--no-playlist",
+            "--no-warnings",
+            "--no-progress",
+            "--restrict-filenames",
+            "--max-filesize",
+            "2G",
+            "-f",
+            "b[ext=mp4][height<=1080]/b[height<=1080]/b",
+        ])
+        .args(["-o", &template, "--print", "after_move:filepath", "--"])
+        .arg(url)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("can't start {}: {e}", tool.display()))?;
+    let printed = String::from_utf8_lossy(&out.stdout);
+    let saved = printed.lines().map(str::trim).filter(|l| !l.is_empty()).map(PathBuf::from).rfind(|p| p.is_file());
+    match saved {
+        Some(p) if out.status.success() => Ok(p),
+        _ => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let low = err.to_ascii_lowercase();
+            let why = if low.contains("login") || low.contains("sign in") || low.contains("cookies") || low.contains("private") {
+                format!("{} shows this video only to signed-in viewers, so FilmCraft can't fetch it", host(url))
+            } else if low.contains("unsupported url") {
+                format!("FilmCraft can't find a video on {}", host(url))
+            } else {
+                // yt-dlp's last line, without its "ERROR: [site] id:" prefix
+                let line = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("it gave no reason").trim();
+                let line = line.trim_start_matches("ERROR:").trim();
+                let line = if line.starts_with('[') { line.split_once(": ").map_or(line, |x| x.1) } else { line };
+                let line: String = line.chars().take(200).collect();
+                format!("{} could not be fetched ({})", host(url), line.trim_end_matches(['.', ' ']))
+            };
+            Err(format!("{why}. Save the video from the site or app and choose the file instead"))
+        }
+    }
+}
+
+/// A file name for a link's video: the site and the last part of the address
+/// (`instagram Dgc1Ok-IdEH`), so the reference is recognisable in the project.
+fn link_name(url: &str) -> String {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    let mut parts = rest.split('/').filter(|p| !p.is_empty());
+    let site = parts.next().unwrap_or_default().trim_start_matches("www.").trim_start_matches("m.");
+    let site = site.split('.').next().unwrap_or_default();
+    let last = parts.next_back().unwrap_or_default();
+    let last = last.rsplit_once('.').map_or(last, |(a, _)| a);
+    let clean = |x: &str| x.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(40).collect::<String>();
+    let name = [clean(site), clean(last)].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ");
+    if name.is_empty() { "reference".into() } else { name }
+}
+
+fn unique_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let mut p = dir.join(format!("{stem}.{ext}"));
+    let mut k = 2;
+    while p.exists() || p.with_extension("mp4").exists() {
+        p = dir.join(format!("{stem} ({k}).{ext}"));
+        k += 1;
+    }
+    p
+}

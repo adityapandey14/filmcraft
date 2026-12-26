@@ -17,6 +17,7 @@
 //! On top of the styles, [`video_types`] describes the kinds of video people post (a Short, a vlog,
 //! a tutorial, a full podcast episode…) and [`upload_kit`] makes what posting one needs: title
 //! options, a description, tags, chapters, thumbnail moments and checks against the site's rules.
+//! [`reference`] measures how a reference video is edited and plans the user's footage the same way.
 //!
 //! API keys never live in this crate: the caller passes them in a [`providers::ProviderConfig`].
 
@@ -31,6 +32,7 @@ pub mod planner;
 pub mod prompt;
 pub mod providers;
 pub mod reels;
+pub mod reference;
 pub mod styles;
 pub mod upload_kit;
 pub mod video_types;

@@ -77,6 +77,41 @@ pub struct ReelJob {
     pub scale: f64,
     /// The command waits for the result (renders wait too).
     pub wait: bool,
+    /// One video edited like a reference video (`ai.matchReference`) instead of a batch.
+    pub reference: Option<RefJob>,
+}
+
+/// The reference of `ai.matchReference`.
+#[derive(Clone, Debug)]
+pub struct RefJob {
+    /// The reference video, imported into the project.
+    pub item: ItemId,
+    pub name: String,
+    pub sound: RefSound,
+    /// The link it came from, if any.
+    pub link: Option<String>,
+}
+
+/// The sound under a matched video.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefSound {
+    /// The clips' own sound.
+    Mine,
+    /// The reference's sound, under the whole video.
+    Reference,
+    None,
+}
+
+impl ReelJob {
+    /// What the command is called in messages and in the undo list.
+    pub fn title(&self) -> &'static str {
+        if self.reference.is_some() { super::reference::TITLE } else { "Generate Vertical Videos" }
+    }
+
+    /// The command's id, for error toasts.
+    pub fn command(&self) -> &'static str {
+        if self.reference.is_some() { super::reference::CMD } else { CMD }
+    }
 }
 
 fn is_video(s: &Session, i: ItemId) -> bool {
@@ -200,6 +235,7 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
             export_folder: str_p(p, "exportFolder").map(str::trim).filter(|f| !f.is_empty()).map(str::to_string),
             scale: p.get("scale").and_then(Value::as_f64).unwrap_or(1.0).clamp(0.25, 1.0),
             wait: bool_p(p, "wait").unwrap_or(false) || cfg!(target_arch = "wasm32"),
+            reference: None,
         }),
     };
     let wait = bool_p(p, "wait").unwrap_or(false) || cfg!(target_arch = "wasm32");
@@ -230,6 +266,28 @@ pub(super) fn photo_work(s: &Session, job: &ReelJob) -> Vec<PhotoWork> {
         .collect()
 }
 
+/// The reference video of a match, to analyse.
+pub struct ReferenceWork {
+    src: filmcraft_media::SharedSource,
+    /// Start in the media and length, seconds.
+    offset: f64,
+    seconds: f64,
+    width: u32,
+    height: u32,
+}
+
+pub(super) fn reference_work(s: &Session, job: &ReelJob) -> Option<ReferenceWork> {
+    let r = job.reference.as_ref()?;
+    let (_, m, range) = s.project.resolve_media(r.item)?;
+    let v = m.info.video.clone()?;
+    let src = s.source(r.item)?;
+    let (offset, seconds) = match range {
+        Some(x) => (x.start.seconds(), x.duration.seconds()),
+        None => (0.0, m.info.duration.seconds()),
+    };
+    Some(ReferenceWork { src, offset, seconds, width: v.width, height: v.height })
+}
+
 /// The plans, and what the build needs beside them.
 pub struct PlannedReels {
     pub ctx: VideoContext,
@@ -238,6 +296,8 @@ pub struct PlannedReels {
     /// Generated music per plan.
     pub music: Vec<Option<PathBuf>>,
     pub warnings: Vec<String>,
+    /// How the reference of a match is edited.
+    pub profile: Option<filmcraft_ai_edit::reference::StyleProfile>,
 }
 
 fn frame_at(src: &filmcraft_media::SharedSource, t: f64, scale: f32) -> Option<(Vec<u8>, usize, usize)> {
@@ -245,16 +305,27 @@ fn frame_at(src: &filmcraft_media::SharedSource, t: f64, scale: f32) -> Option<(
     Some((f.to_rgba8().to_vec(), f.width as usize, f.height as usize))
 }
 
+/// What a vertical-video job looks at beside the clips.
+pub struct Extras {
+    pub photos: Vec<PhotoWork>,
+    /// The reference of a match.
+    pub reference: Option<ReferenceWork>,
+}
+
 pub(super) fn plan_job(
     job: &ReelJob,
     mut ctx: VideoContext,
     work: &[(Work, f64)],
-    photos: Vec<PhotoWork>,
+    extras: Extras,
     mut warnings: Vec<String>,
     prog: &filmcraft_export::Progress,
     done: &mut u64,
 ) -> std::result::Result<PlannedReels, String> {
     use std::sync::atomic::Ordering;
+    let Extras { photos, reference } = extras;
+    if job.reference.is_some() {
+        return plan_reference(job, ctx, work, reference, warnings, prog, done);
+    }
     // short pieces show every cut the few-frames-a-second analysis missed: look again, closer
     *lock(&prog.status) = "Looking for cuts inside the shots…".into();
     split_hidden_cuts(&mut ctx, work, prog)?;
@@ -335,7 +406,86 @@ pub(super) fn plan_job(
     }
     *done += 10;
     prog.done.store(*done, Ordering::Relaxed);
-    Ok(PlannedReels { ctx, photos: measured, plans, music, warnings })
+    Ok(PlannedReels { ctx, photos: measured, plans, music, warnings, profile: None })
+}
+
+/// Most frames of a reference looked at.
+const REFERENCE_FRAMES: f64 = 1500.0;
+
+/// `ai.matchReference`: measure how the reference is edited, then plan the footage the same way.
+fn plan_reference(
+    job: &ReelJob,
+    mut ctx: VideoContext,
+    work: &[(Work, f64)],
+    reference: Option<ReferenceWork>,
+    warnings: Vec<String>,
+    prog: &filmcraft_export::Progress,
+    done: &mut u64,
+) -> std::result::Result<PlannedReels, String> {
+    use filmcraft_ai_edit::reference::{self as rf, Colour, MatchInput, MatchRequest, ReferenceAnalyser};
+    use std::sync::atomic::Ordering;
+    let rj = job.reference.as_ref().ok_or("there is no reference video")?;
+    let r = reference.ok_or("the reference video could not be opened")?;
+    *lock(&prog.status) = "Studying how the reference is edited…".into();
+    // ten frames a second finds every cut and camera move; a long reference is looked at less often
+    let rate = (REFERENCE_FRAMES / r.seconds.max(0.1)).clamp(2.0, 10.0);
+    let scale = (ANALYSIS_WIDTH / f64::from(r.width.max(1))).min(1.0) as f32;
+    let mut analyser = ReferenceAnalyser::new();
+    let n = (r.seconds * rate).floor().max(1.0) as usize;
+    for k in 0..=n {
+        if stopped(prog) {
+            return Err("Stopped: nothing was changed".into());
+        }
+        let t = (k as f64 / rate).min((r.seconds - 0.02).max(0.0));
+        if let Some((rgba, w, h)) = frame_at(&r.src, t + r.offset, scale) {
+            analyser.push(t, &rgba, w, h);
+        }
+    }
+    if analyser.frames() < 2 {
+        return Err("FilmCraft can't read the pictures of the reference video".into());
+    }
+    let profile = analyser.finish(r.width, r.height, r.seconds);
+    *done += 5;
+    prog.done.store(*done, Ordering::Relaxed);
+    *lock(&prog.status) = "Looking for cuts inside the shots…".into();
+    split_hidden_cuts(&mut ctx, work, prog)?;
+    // where the subject is through each shot of the footage, and the footage's own colour
+    *lock(&prog.status) = "Following the subject of each shot…".into();
+    let mut looks = BTreeMap::new();
+    let mut tracks: BTreeMap<String, Vec<(f64, (f64, f64))>> = BTreeMap::new();
+    let mut stats = Vec::new();
+    for (w, offset) in work {
+        let Some(clip) = ctx.clips.iter().find(|c| c.id == format!("c{}", w.index + 1)) else { continue };
+        let scale = (ANALYSIS_WIDTH / f64::from(w.width.max(1))).min(1.0) as f32;
+        for sh in &clip.shots {
+            if stopped(prog) {
+                return Err("Stopped: nothing was changed".into());
+            }
+            let mut track = Vec::new();
+            for share in [0.08, 0.36, 0.64, 0.92] {
+                let t = sh.start + (sh.end - sh.start) * share;
+                let Some((a, fw, fh)) = frame_at(&w.src, t + offset, scale) else { continue };
+                let b = frame_at(&w.src, (t + 0.2).min(sh.end - 0.02) + offset, scale).filter(|(_, x, y)| *x == fw && *y == fh);
+                let next = b.as_ref().map(|x| x.0.as_slice());
+                track.push((t, plan::focus_point(&a, fw, fh, next)));
+                stats.push(rf::frame_stats(t, &a, fw, fh));
+                if share == 0.36 {
+                    looks.insert(sh.id.clone(), plan::shot_look(&a, fw, fh, next));
+                }
+            }
+            tracks.insert(sh.id.clone(), track);
+        }
+    }
+    *lock(&prog.status) = "Planning the video…".into();
+    let input = MatchInput { ctx: &ctx, shots: &looks, tracks: &tracks, colour: Colour::of(&stats) };
+    let req = MatchRequest { seconds: job.request.seconds, keep_sound: rj.sound == RefSound::Mine, reference_name: rj.name.clone() };
+    let mut planned = rf::plan_match(&profile, &input, &req).ok_or("there is no usable footage: the clips need at least a quarter of a second of picture")?;
+    if let Some(t) = &job.request.title {
+        planned.texts.push(filmcraft_ai_edit::reels::TextCard { text: t.clone(), at: 0.0, seconds: planned.seconds().min(3.0) });
+    }
+    *done += 10;
+    prog.done.store(*done, Ordering::Relaxed);
+    Ok(PlannedReels { ctx, photos: Vec::new(), plans: vec![planned], music: vec![None], warnings, profile: Some(profile) })
 }
 
 /// Times of the cuts inside `start..end` of a clip, from frames 1/10 s apart: a frame much more
@@ -399,8 +549,9 @@ fn split_hidden_cuts(ctx: &mut VideoContext, work: &[(Work, f64)], prog: &filmcr
 /// Build every planned video, report it, and render the ones asked for.
 pub(super) fn finish(s: &mut Session, job: u64, req: &AutoRequest, planned: &PlannedReels) {
     let Some(rj) = req.reels.as_ref() else { return };
+    let title = rj.title();
     let before = s.state.active_sequence;
-    let built = s.edit_group("Generate Vertical Videos", |s| {
+    let built = s.edit_group(title, |s| {
         let mut out = Vec::new();
         for (k, p) in planned.plans.iter().enumerate() {
             match build_one(s, req, rj, planned, k) {
@@ -416,7 +567,7 @@ pub(super) fn finish(s: &mut Session, job: u64, req: &AutoRequest, planned: &Pla
     let mut videos = match built {
         Ok(v) => v,
         Err(e) => {
-            s.error_toast(CMD, format!("Generate Vertical Videos: {e}"));
+            s.error_toast(rj.command(), format!("{title}: {e}"));
             if let Some(j) = s.jobs.iter().find(|j| j.id == job) {
                 *lock(&j.result) = Some(Err(e.to_string()));
             }
@@ -430,7 +581,7 @@ pub(super) fn finish(s: &mut Session, job: u64, req: &AutoRequest, planned: &Pla
         match folder {
             Some(dir) => {
                 if let Err(e) = std::fs::create_dir_all(&dir) {
-                    s.error_toast(CMD, format!("Generate Vertical Videos: {}: {e}", dir.display()));
+                    s.error_toast(rj.command(), format!("{title}: {}: {e}", dir.display()));
                 } else {
                     for v in &mut videos {
                         let Some(seq) = v["sequence"].as_u64() else { continue };
@@ -447,32 +598,41 @@ pub(super) fn finish(s: &mut Session, job: u64, req: &AutoRequest, planned: &Pla
                             Err(e) => v["export"] = json!({"error": e.to_string()}),
                         }
                     }
-                    s.toast(format!("Vertical videos are being saved in {}", dir.display()));
+                    s.toast(format!("The videos are being saved in {}", dir.display()));
                 }
             }
-            None => s.error_toast(CMD, "Generate Vertical Videos: no folder to save the videos in"),
+            None => s.error_toast(rj.command(), format!("{title}: no folder to save the videos in")),
         }
     }
     if let Some(first) = videos.iter().find_map(|v| v["sequence"].as_u64()) {
         s.state.active_sequence = Some(ItemId(first));
         s.set_playhead(Tick::ZERO);
     }
-    s.toast(format!("Generate Vertical Videos: {made} video(s) made, each in its own sequence"));
-    s.ai_last = Some(json!({
-        "command": CMD,
+    if rj.reference.is_some() {
+        s.toast(format!("{title}: the matched video is in its own sequence"));
+    } else {
+        s.toast(format!("{title}: {made} video(s) made, each in its own sequence"));
+    }
+    let mut last = json!({
+        "command": rj.command(),
         "videos": videos,
         "photos": planned.photos.len(),
         "clips": planned.ctx.clips.len(),
         "warnings": planned.warnings,
-    }));
+    });
+    if let (Some(r), Some(profile)) = (&rj.reference, &planned.profile) {
+        last["reference"] = json!({"item": r.item.0, "name": r.name, "link": r.link, "profile": profile, "summary": profile.describe()});
+    }
+    s.ai_last = Some(last);
 }
 
 fn export_folder(s: &Session, rj: &ReelJob) -> Option<PathBuf> {
     if let Some(f) = &rj.export_folder {
         return Some(PathBuf::from(crate::export_tools::expand_home(f)));
     }
-    let beside = s.path.as_deref().and_then(|p| std::path::Path::new(p).parent()).map(|d| d.join("Vertical Videos"));
-    beside.or_else(|| crate::autosave::default_data_dir().map(|d| d.join("Vertical Videos")))
+    let name = if rj.reference.is_some() { "Matched Videos" } else { "Vertical Videos" };
+    let beside = s.path.as_deref().and_then(|p| std::path::Path::new(p).parent()).map(|d| d.join(name));
+    beside.or_else(|| crate::autosave::default_data_dir().map(|d| d.join(name)))
 }
 
 fn safe_file_name(name: &str) -> String {
@@ -508,7 +668,7 @@ fn snap(seconds: f64) -> Tick {
 
 fn build_one(s: &mut Session, req: &AutoRequest, rj: &ReelJob, planned: &PlannedReels, k: usize) -> Result<Value> {
     let p = &planned.plans[k];
-    let (fw, fh) = (plan::WIDTH, plan::HEIGHT);
+    let (fw, fh) = p.frame();
     s.execute("file.newSequence", json!({"name": p.name, "width": fw, "height": fh, "fps": FPS, "video": 3, "audio": 3}))?;
     let seq = s.state.active_sequence.ok_or(EngineError::NoSequence)?;
     let mut warnings: Vec<String> = Vec::new();
@@ -580,7 +740,10 @@ fn build_one(s: &mut Session, req: &AutoRequest, rj: &ReelJob, planned: &Planned
     add_look(s, p, &placed, &mut warnings);
     let captions = p.captions && add_captions(s, &mut warnings);
     add_texts(s, p, &mut warnings);
-    let music = add_music(s, p, planned.music.get(k).and_then(Option::as_ref), seq, total, &mut warnings);
+    let mut music = add_music(s, p, planned.music.get(k).and_then(Option::as_ref), seq, total, &mut warnings);
+    if let Some(r) = rj.reference.as_ref().filter(|r| r.sound == RefSound::Reference) {
+        music = add_reference_sound(s, r, total, &mut warnings);
+    }
     set_footage_level(s, p, &placed);
     s.state.selection.clear();
     s.state.active_sequence = Some(seq);
@@ -621,16 +784,22 @@ fn fill_gaps(s: &mut Session, placed: &[Placed]) -> usize {
 /// Motion: scale and position that keep the subject in the 9:16 frame, animated from the piece's
 /// first framing to its last.
 fn frame_pieces(s: &mut Session, p: &ReelPlan, placed: &[Placed], warnings: &mut Vec<String>) {
-    let (fw, fh) = (f64::from(plan::WIDTH), f64::from(plan::HEIGHT));
+    let (fw, fh) = p.frame();
+    let (fw, fh) = (f64::from(fw), f64::from(fh));
     for pl in placed {
         let x = &p.pieces[pl.piece];
         let (sw, sh) = pl.size;
         let fit_to_frame = s.active_sequence().and_then(|q| q.find_item(pl.video)).is_some_and(|(_, it)| it.scale_to_frame);
         // Scale to Frame Size already fits the source in the frame; Motion's scale goes on top
         let base = if fit_to_frame { (fw / sw).min(fh / sh) * 100.0 } else { 100.0 };
-        let set = |s: &mut Session, f: Framing, at: Option<Tick>| -> std::result::Result<(), String> {
+        let rolls = x.roll != (0.0, 0.0);
+        let set = |s: &mut Session, f: Framing, roll: f64, at: Option<Tick>| -> std::result::Result<(), String> {
             let (scale, (px, py)) = plan::motion_for(f, sw, sh, fw, fh);
-            for (param, value) in [("scale", json!(scale / base * 100.0)), ("position", json!([px, py]))] {
+            let mut params = vec![("scale", json!(scale / base * 100.0)), ("position", json!([px, py]))];
+            if rolls {
+                params.push(("rotation", json!(roll)));
+            }
+            for (param, value) in params {
                 let mut q = json!({"clip": pl.video.0, "effect": "motion", "param": param, "value": value});
                 if let Some(t) = at {
                     q["keyframe"] = json!(true);
@@ -642,10 +811,10 @@ fn frame_pieces(s: &mut Session, p: &ReelPlan, placed: &[Placed], warnings: &mut
             Ok(())
         };
         let end = s.active_sequence().and_then(|q| q.find_item(pl.video)).map(|(_, it)| it.end()).unwrap_or(pl.end);
-        let r = if x.from == x.to {
-            set(s, x.from, None)
+        let r = if x.from == x.to && x.roll.0 == x.roll.1 {
+            set(s, x.from, x.roll.0, None)
         } else {
-            set(s, x.from, Some(pl.start)).and_then(|()| set(s, x.to, Some(end - Tick::from_seconds_f64(1.0 / FPS))))
+            set(s, x.from, x.roll.0, Some(pl.start)).and_then(|()| set(s, x.to, x.roll.1, Some(end - Tick::from_seconds_f64(1.0 / FPS))))
         };
         if let Err(e) = r {
             warnings.push(format!("piece {}: framing not set: {e}", pl.piece + 1));
@@ -669,7 +838,7 @@ fn add_transitions(s: &mut Session, p: &ReelPlan, placed: &[Placed]) -> usize {
 }
 
 fn add_look(s: &mut Session, p: &ReelPlan, placed: &[Placed], warnings: &mut Vec<String>) {
-    let grade = p.look != "None" || (p.saturation - 100.0).abs() > 1.0 || p.contrast.abs() > 1.0 || p.vignette > 0.01;
+    let grade = p.look != "None" || (p.saturation - 100.0).abs() > 1.0 || p.contrast.abs() > 1.0 || p.vignette > 0.01 || p.grade.is_some();
     if !grade {
         return;
     }
@@ -687,6 +856,11 @@ fn add_look(s: &mut Session, p: &ReelPlan, placed: &[Placed], warnings: &mut Vec
     params.push(("contrast", json!(p.contrast.clamp(-100.0, 100.0))));
     if p.vignette > 0.01 {
         params.push(("vignette_amount", json!(-(p.vignette.clamp(0.0, 1.0) * 2.5))));
+    }
+    if let Some(g) = &p.grade {
+        params.push(("exposure", json!(g.exposure.clamp(-3.0, 3.0))));
+        params.push(("temperature", json!(g.temperature.clamp(-100.0, 100.0))));
+        params.push(("tint", json!(g.tint.clamp(-100.0, 100.0))));
     }
     for c in &clips {
         for (param, value) in &params {
@@ -721,8 +895,9 @@ fn add_captions(s: &mut Session, warnings: &mut Vec<String>) -> bool {
 
 /// Text over the opening: bold, outlined, high in the frame, clear of where apps put their buttons.
 fn add_texts(s: &mut Session, p: &ReelPlan, warnings: &mut Vec<String>) {
-    let (fw, fh) = (f64::from(plan::WIDTH), f64::from(plan::HEIGHT));
-    let unit = fw;
+    let (fw, fh) = p.frame();
+    let (fw, fh) = (f64::from(fw), f64::from(fh));
+    let unit = fw.min(fh);
     for t in &p.texts {
         let pos = [fw / 2.0, fh * 0.24];
         let at = snap(t.at);
@@ -759,6 +934,24 @@ fn add_music(s: &mut Session, p: &ReelPlan, path: Option<&PathBuf>, seq: ItemId,
         }
         Err(e) => {
             warnings.push(format!("music not placed: {e}"));
+            Value::Null
+        }
+    }
+}
+
+/// The reference's own sound under the whole matched video, on A2.
+fn add_reference_sound(s: &mut Session, r: &RefJob, total: f64, warnings: &mut Vec<String>) -> Value {
+    if !s.project.source_streams(r.item).1 {
+        warnings.push("the reference video has no sound to use".into());
+        return Value::Null;
+    }
+    match s.execute("timeline.place", json!({"item": r.item.0, "track": "A2", "time": 0, "duration": snap(total).0})) {
+        Ok(v) => {
+            let _ = s.execute("essentialSound.setType", json!({"clips": clip_ids(&v), "type": "music"}));
+            json!({"source": "the reference video's sound", "name": r.name})
+        }
+        Err(e) => {
+            warnings.push(format!("the reference's sound was not placed: {e}"));
             Value::Null
         }
     }

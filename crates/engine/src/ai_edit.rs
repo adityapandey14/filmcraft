@@ -110,6 +110,7 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
         ),
         spec("ai.lastResult", "Last AI Auto Edit", &[], "{}", last_result, false),
         reels::command(),
+        reference::command(),
         spec("ai.reelStyles", "Vertical Video Styles", &[], "{}", reels::list_styles, false),
         spec("ai.videoTypes", "AI Video Types", &[], "{}", list_video_types, false),
         spec(
@@ -747,6 +748,7 @@ fn start_analysis(s: &mut Session, i: usize, wait: bool) -> Result<()> {
         ));
     }
     let photos = req.reels.as_ref().map(|r| reels::photo_work(s, r)).unwrap_or_default();
+    let reference = req.reels.as_ref().and_then(|r| reels::reference_work(s, r));
     if work.is_empty() && photos.is_empty() {
         let msg = "none of the clips could be opened".to_string();
         if let Some(j) = s.jobs.iter().find(|j| j.id == id) {
@@ -764,7 +766,7 @@ fn start_analysis(s: &mut Session, i: usize, wait: bool) -> Result<()> {
     let run = move || {
         use std::sync::atomic::Ordering;
         let t0 = web_time::Instant::now();
-        let r = run_job(&req, work, photos, rate, &prog);
+        let r = run_job(&req, work, photos, reference, rate, &prog);
         let secs = t0.elapsed().as_secs_f64();
         *lock(&prog.status) = match &r {
             Ok(Output::Edit(p)) => format!("Planned {} piece(s) with {}", p.outcome.plan.segments.len(), p.outcome.planned_by),
@@ -796,6 +798,7 @@ fn run_job(
     req: &AutoRequest,
     work: Vec<(Work, f64)>,
     photos: Vec<reels::PhotoWork>,
+    reference: Option<reels::ReferenceWork>,
     rate: f64,
     prog: &filmcraft_export::Progress,
 ) -> std::result::Result<Output, String> {
@@ -825,7 +828,7 @@ fn run_job(
         }
     }
     if let Some(job) = &req.reels {
-        return reels::plan_job(job, ctx, &work, photos, warnings, prog, &mut done).map(|r| Output::Reels(Box::new(r)));
+        return reels::plan_job(job, ctx, &work, reels::Extras { photos, reference }, warnings, prog, &mut done).map(|r| Output::Reels(Box::new(r)));
     }
     // the user's libraries
     let library_music = folder_files(req.music_folder.as_deref(), AUDIO_EXT, 200);
@@ -1350,14 +1353,16 @@ pub fn poll(s: &mut Session) {
             Ok(Output::Edit(p)) => p,
             Ok(Output::Reels(r)) => {
                 if pj.epoch != s.document_epoch {
-                    s.error_toast(reels::CMD, "Generate Vertical Videos: the project was replaced; nothing was changed");
+                    let rj = pj.request.reels.as_ref();
+                    let (cmd, title) = rj.map_or((reels::CMD, "Generate Vertical Videos"), |r| (r.command(), r.title()));
+                    s.error_toast(cmd, format!("{title}: the project was replaced; nothing was changed"));
                     continue;
                 }
                 reels::finish(s, id, &pj.request, &r);
                 continue;
             }
             Err(e) => {
-                let what = if pj.request.reels.is_some() { "Generate Vertical Videos" } else { "AI Auto Edit" };
+                let what = pj.request.reels.as_ref().map_or("AI Auto Edit", |r| r.title());
                 s.error_toast(CMD, format!("{what}: {e}"));
                 continue;
             }
@@ -2169,6 +2174,7 @@ fn write_kit(s: &mut Session, src: &KitSource) -> Result<Value> {
 }
 
 mod reels;
+mod reference;
 
 #[cfg(test)]
 mod tests;
