@@ -128,6 +128,7 @@ fn three_shot_reference() -> StyleProfile {
         ],
         colour: Colour { luma: 0.6, contrast: 0.25, saturation: 0.5, warmth: -0.2, tint: 0.0 },
         sample_rate: 10.0,
+        ..Default::default()
     }
 }
 
@@ -136,7 +137,13 @@ fn the_plan_follows_the_reference_shot_by_shot() {
     let reference = three_shot_reference();
     let ctx = footage(&[(0.0, 12.0)]);
     let (looks, tracks) = (BTreeMap::new(), BTreeMap::new());
-    let input = MatchInput { ctx: &ctx, shots: &looks, tracks: &tracks, colour: Colour { luma: 0.5, contrast: 0.2, saturation: 0.3, warmth: 0.05, tint: 0.0 } };
+    let input = MatchInput {
+        ctx: &ctx,
+        shots: &looks,
+        tracks: &tracks,
+        footage: &[],
+        colour: Colour { luma: 0.5, contrast: 0.2, saturation: 0.3, warmth: 0.05, tint: 0.0 },
+    };
     let plan = plan_match(&reference, &input, &MatchRequest { keep_sound: true, ..Default::default() }).expect("a plan");
     assert_eq!(plan.pieces.len(), 3);
     assert!((plan.seconds() - 6.0).abs() < 1e-6, "the video is as long as the reference");
@@ -164,7 +171,7 @@ fn more_shots_than_the_reference_has_each_piece_on_its_own_shot() {
     let reference = three_shot_reference();
     let ctx = footage(&[(0.0, 4.0), (4.0, 8.0), (8.0, 12.0), (12.0, 16.0), (16.0, 20.0), (20.0, 24.0)]);
     let (looks, tracks) = (BTreeMap::new(), BTreeMap::new());
-    let input = MatchInput { ctx: &ctx, shots: &looks, tracks: &tracks, colour: Colour::default() };
+    let input = MatchInput { ctx: &ctx, shots: &looks, tracks: &tracks, footage: &[], colour: Colour::default() };
     let plan = plan_match(&reference, &input, &MatchRequest::default()).expect("a plan");
     let shot_of = |t: f64| ctx.clips[0].shots.iter().position(|s| t >= s.start && t < s.end);
     let used: Vec<Option<usize>> = plan.pieces.iter().map(|p| if let Source::Video { start, .. } = p.source { shot_of(start) } else { None }).collect();
@@ -181,7 +188,7 @@ fn short_footage_or_reference_sets_a_sensible_length() {
     let reference = three_shot_reference();
     let ctx = footage(&[(0.0, 4.0)]);
     let (looks, tracks) = (BTreeMap::new(), BTreeMap::new());
-    let input = MatchInput { ctx: &ctx, shots: &looks, tracks: &tracks, colour: Colour::default() };
+    let input = MatchInput { ctx: &ctx, shots: &looks, tracks: &tracks, footage: &[], colour: Colour::default() };
     let plan = plan_match(&reference, &input, &MatchRequest::default()).expect("a plan");
     assert!(plan.seconds() <= 4.0 + 1e-6, "no longer than the footage");
     assert!(plan.notes.iter().any(|n| n.contains("shorter")));
@@ -189,4 +196,63 @@ fn short_footage_or_reference_sets_a_sensible_length() {
     let tiny = StyleProfile { seconds: 0.8, shots: vec![RefShot { start: 0.0, end: 0.8, zoom: 1.0, ..Default::default() }], ..three_shot_reference() };
     let plan = plan_match(&tiny, &input, &MatchRequest::default()).expect("a plan");
     assert!(plan.seconds() > 3.0);
+}
+
+#[test]
+fn a_fast_pull_out_is_a_move_not_a_cut() {
+    // a second still, a pull out to half the size in three frames, then still again
+    let mut frames: Vec<Vec<u8>> = (0..10).map(|_| frame(0, 1.6, 0.0, 0.0, 0.0)).collect();
+    frames.extend([1.3, 1.05, 0.85].iter().map(|z| frame(0, *z, 0.0, 0.0, 0.0)));
+    frames.extend((0..10).map(|_| frame(0, 0.8, 0.0, 0.0, 0.0)));
+    let p = profile(&frames);
+    assert_eq!(p.shots.len(), 1, "{:?}", p.describe());
+    assert_eq!(p.moves.len(), 1, "{:?}", p.describe());
+    let m = p.moves[0];
+    assert!(m.zoom < 0.75 && m.start > 0.8 && m.end < 1.5, "{m:?}");
+}
+
+#[test]
+fn a_sideways_picture_is_told_by_where_the_sky_is() {
+    // texture with a smooth bright blue band down the right edge: the top of the world is there
+    let sideways = |kind: u32| -> Vec<u8> {
+        let mut f = frame(kind, 1.0, 0.0, 0.0, 0.0);
+        for y in 0..H {
+            for x in W * 4 / 5..W {
+                let k = 4 * (y * W + x);
+                f[k..k + 3].copy_from_slice(&[150, 200, 250]);
+            }
+        }
+        f
+    };
+    let p = profile(&(0..12).map(|i| sideways(i % 2)).collect::<Vec<_>>());
+    assert!((p.orientation - 90.0).abs() < 1e-9, "{:?}", p.describe());
+    let upright = profile(&(0..12).map(|i| frame(i % 2, 1.0, 0.0, 0.0, 0.0)).collect::<Vec<_>>());
+    assert_eq!(upright.orientation, 0.0);
+}
+
+#[test]
+fn the_footages_own_fast_move_lands_where_the_references_does() {
+    // the reference holds 3 s, pulls out fast for half a second, holds 2.5 s, filmed sideways
+    let reference = StyleProfile {
+        width: 1080,
+        height: 1920,
+        seconds: 6.0,
+        shots: vec![RefShot { start: 0.0, end: 6.0, zoom: 0.4, ..Default::default() }],
+        moves: vec![Move { start: 3.0, end: 3.5, zoom: 0.4 }],
+        orientation: 90.0,
+        ..Default::default()
+    };
+    // the footage pulls back slowly between 1.5 s and 2.5 s, upright
+    let ctx = footage(&[(0.0, 8.0)]);
+    let mine = vec![StyleProfile { seconds: 8.0, moves: vec![Move { start: 1.5, end: 2.5, zoom: 0.5 }], ..Default::default() }];
+    let (looks, tracks) = (BTreeMap::new(), BTreeMap::new());
+    let input = MatchInput { ctx: &ctx, shots: &looks, tracks: &tracks, footage: &mine, colour: Colour::default() };
+    let plan = plan_match(&reference, &input, &MatchRequest::default()).expect("a plan");
+    assert_eq!(plan.pieces.len(), 3, "before, during and after the move");
+    let starts = plan.starts();
+    assert!((starts[1] - 3.0).abs() < 1e-6, "the move starts when the reference's does: {starts:?}");
+    let Source::Video { start, end, .. } = plan.pieces[1].source else { panic!("a video piece") };
+    assert!(start <= 1.5 + 1e-6 && end >= 2.5 - 1e-6, "the footage's own move plays in it");
+    assert!(plan.pieces[1].speed > 150.0, "and faster, like the reference's: {}", plan.pieces[1].speed);
+    assert!(plan.pieces.iter().all(|p| p.roll == (90.0, 90.0)), "turned the way the reference is");
 }

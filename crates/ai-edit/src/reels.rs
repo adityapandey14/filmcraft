@@ -1472,5 +1472,19 @@ pub fn motion_for(f: Framing, sw: f64, sh: f64, fw: f64, fh: f64) -> (f64, (f64,
     (k * 100.0, (px, py))
 }
 
+/// [`motion_for`] for a picture turned by `roll` degrees (clockwise): a quarter turn swaps the
+/// source's width and height and moves the framing point with the picture, so a wide picture
+/// turned sideways fills a tall frame. Rotation is about the picture's centre.
+pub fn motion_for_rolled(f: Framing, roll: f64, sw: f64, sh: f64, fw: f64, fh: f64) -> (f64, (f64, f64)) {
+    let quarters = ((roll / 90.0).round() as i64).rem_euclid(4);
+    let (sw, sh, x, y) = match quarters {
+        1 => (sh, sw, 1.0 - f.y, f.x),
+        2 => (sw, sh, 1.0 - f.x, 1.0 - f.y),
+        3 => (sh, sw, f.y, 1.0 - f.x),
+        _ => (sw, sh, f.x, f.y),
+    };
+    motion_for(Framing { x, y, zoom: f.zoom }, sw, sh, fw, fh)
+}
+
 #[cfg(test)]
 mod tests;

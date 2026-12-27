@@ -476,8 +476,27 @@ fn plan_reference(
             tracks.insert(sh.id.clone(), track);
         }
     }
+    // each clip measured like the reference: its own fast moves (to line up with the reference's)
+    // and which way is up
+    *lock(&prog.status) = "Measuring the camera moves in your videos…".into();
+    let mut footage = vec![rf::StyleProfile::default(); work.iter().map(|(w, _)| w.index + 1).max().unwrap_or(0)];
+    for (w, offset) in work {
+        let scale = (ANALYSIS_WIDTH / f64::from(w.width.max(1))).min(1.0) as f32;
+        let mut a = ReferenceAnalyser::new();
+        let n = (w.seconds * 10.0).floor().max(1.0) as usize;
+        for k in 0..=n.min(REFERENCE_FRAMES as usize) {
+            if stopped(prog) {
+                return Err("Stopped: nothing was changed".into());
+            }
+            let t = (k as f64 / 10.0).min((w.seconds - 0.02).max(0.0));
+            if let Some((rgba, fw, fh)) = frame_at(&w.src, t + offset, scale) {
+                a.push(t, &rgba, fw, fh);
+            }
+        }
+        footage[w.index] = a.finish(w.width, w.height, w.seconds);
+    }
     *lock(&prog.status) = "Planning the video…".into();
-    let input = MatchInput { ctx: &ctx, shots: &looks, tracks: &tracks, colour: Colour::of(&stats) };
+    let input = MatchInput { ctx: &ctx, shots: &looks, tracks: &tracks, colour: Colour::of(&stats), footage: &footage };
     let req = MatchRequest { seconds: job.request.seconds, keep_sound: rj.sound == RefSound::Mine, reference_name: rj.name.clone() };
     let mut planned = rf::plan_match(&profile, &input, &req).ok_or("there is no usable footage: the clips need at least a quarter of a second of picture")?;
     if let Some(t) = &job.request.title {
@@ -794,7 +813,7 @@ fn frame_pieces(s: &mut Session, p: &ReelPlan, placed: &[Placed], warnings: &mut
         let base = if fit_to_frame { (fw / sw).min(fh / sh) * 100.0 } else { 100.0 };
         let rolls = x.roll != (0.0, 0.0);
         let set = |s: &mut Session, f: Framing, roll: f64, at: Option<Tick>| -> std::result::Result<(), String> {
-            let (scale, (px, py)) = plan::motion_for(f, sw, sh, fw, fh);
+            let (scale, (px, py)) = plan::motion_for_rolled(f, roll, sw, sh, fw, fh);
             let mut params = vec![("scale", json!(scale / base * 100.0)), ("position", json!([px, py]))];
             if rolls {
                 params.push(("rotation", json!(roll)));

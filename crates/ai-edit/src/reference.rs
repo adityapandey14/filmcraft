@@ -3,20 +3,24 @@
 //! The engine decodes the reference a few times a second and feeds the frames to a
 //! [`ReferenceAnalyser`], which measures what makes up the edit, its fingerprint:
 //!
-//! - the frame shape and length;
+//! - the frame shape and length, and which way the picture is turned (a phone held sideways);
 //! - where the cuts are, so the length of every shot and the rhythm of the cutting;
 //! - how each cut is made: a plain cut, a dissolve, a flash of white or a whip pan;
-//! - how the camera moves inside each shot: pushing in or pulling out, rolling, panning;
+//! - how the camera moves inside each shot: pushing in or pulling out, rolling, panning, and the
+//!   fast moves (a quick pull out to reveal the place);
 //! - the colour: brightness, contrast, saturation, warm or cool, green or magenta.
 //!
 //! [`plan_match`] then plans the user's footage with that fingerprint: as many pieces as the
 //! reference has shots, each as long as its shot (scaled to the length asked for), in recorded
-//! order, framed on the subject, with the same camera moves, the same transitions and a colour
-//! grade that moves the footage's own colour toward the reference's. The plan is a
-//! [`ReelPlan`], so the engine builds it as it builds a vertical video.
+//! order, framed on the subject and turned the way the reference is, with the same camera moves,
+//! the same transitions and a colour grade that moves the footage's own colour toward the
+//! reference's. Where the reference makes a fast move and the footage has one too (the same
+//! clips are measured the same way), the footage's move is put where the reference's is and
+//! played as fast, with the stretches before and after timed to match: a speed ramp. The plan is
+//! a [`ReelPlan`], so the engine builds it as it builds a vertical video.
 //!
-//! What it does not do yet, and says so in the plan's notes: read words on the picture, hear the
-//! reference's sound (cuts follow the picture, not the beat), and copy speed ramps.
+//! What it does not do yet, and says so in the plan's notes: read words on the picture and hear
+//! the reference's sound (cuts follow the picture, not the beat).
 
 use std::collections::BTreeMap;
 
@@ -50,6 +54,10 @@ pub struct FrameStats {
     pub tint: f64,
     /// Average colour of a 3 × 3 grid, 0..1 per channel, to find cuts.
     pub signature: Vec<f64>,
+    /// How much the band along each edge (top, right, bottom, left) looks like open sky: bright,
+    /// blue and smooth. Tells which way is up in a picture filmed sideways.
+    #[serde(default)]
+    pub sky: [f64; 4],
 }
 
 /// Measure one RGBA frame.
@@ -88,7 +96,40 @@ pub fn frame_stats(t: f64, rgba: &[u8], w: usize, h: usize) -> FrameStats {
         }
     }
     let luma = sum / nf;
-    FrameStats { t, luma, contrast: (sq / nf - luma * luma).max(0.0).sqrt(), saturation: sat / nf, warmth: warm / nf, tint: tint / nf, signature }
+    let sky = sky_bands(rgba, w, h);
+    FrameStats { t, luma, contrast: (sq / nf - luma * luma).max(0.0).sqrt(), saturation: sat / nf, warmth: warm / nf, tint: tint / nf, signature, sky }
+}
+
+/// [`FrameStats::sky`]: brightness plus blueness minus texture in the outer fifth along each edge.
+fn sky_bands(rgba: &[u8], w: usize, h: usize) -> [f64; 4] {
+    if w < 5 || h < 5 {
+        return [0.0; 4];
+    }
+    let luma = |x: usize, y: usize| {
+        let k = 4 * (y * w + x);
+        (0.2126 * f64::from(rgba[k]) + 0.7152 * f64::from(rgba[k + 1]) + 0.0722 * f64::from(rgba[k + 2])) / 255.0
+    };
+    let (bw, bh) = ((w / 5).max(1), (h / 5).max(1));
+    // top, right, bottom, left
+    let bands = [(0, w, 0, bh), (w - bw, w, 0, h), (0, w, h - bh, h), (0, bw, 0, h)];
+    let mut out = [0.0; 4];
+    for (i, (x0, x1, y0, y1)) in bands.into_iter().enumerate() {
+        let (mut l, mut blue, mut tex, mut n) = (0.0, 0.0, 0.0, 0.0);
+        for y in (y0..y1.saturating_sub(1)).step_by(2) {
+            for x in (x0..x1.saturating_sub(1)).step_by(2) {
+                let k = 4 * (y * w + x);
+                let v = luma(x, y);
+                l += v;
+                blue += (f64::from(rgba[k + 2]) - f64::from(rgba[k])) / 255.0;
+                tex += (v - luma(x + 1, y)).abs() + (v - luma(x, y + 1)).abs();
+                n += 1.0;
+            }
+        }
+        if n > 0.0 {
+            out[i] = l / n + 1.5 * blue / n - 6.0 * tex / n;
+        }
+    }
+    out
 }
 
 /// A small grey copy of a frame, for measuring the camera move.
@@ -192,9 +233,25 @@ pub fn motion_between(a: &Gray, b: &Gray) -> Motion {
             }
         }
     }
+    // a fast push or pull (a lens switch, a jump back) changes the size by much more than a few
+    // per cent between two frames: a coarse look over half to twice the size first
+    let mut coarse = 1.0f32;
+    for sc in [0.5f32, 0.58, 0.66, 0.75, 0.83, 0.91, 1.1, 1.2, 1.33, 1.5, 1.7, 2.0] {
+        for ri in (-10..=10).step_by(5) {
+            let c = warp_cost(a, b, sc, ri as f32, bx * sc, by * sc);
+            if c < best * 0.85 {
+                (best, coarse, br) = (c, sc, ri as f32);
+            }
+        }
+    }
+    if coarse != 1.0 {
+        bs = coarse;
+        (bx, by) = (bx * coarse, by * coarse);
+    }
+    let (c0, r0c) = (bs, if coarse != 1.0 { br } else { 0.0 });
     for si in -5..=5 {
         for ri in -10..=10 {
-            let (sc, ro) = (1.0 + si as f32 * 0.02, ri as f32);
+            let (sc, ro) = (c0 * (1.0 + si as f32 * 0.02), if coarse != 1.0 { r0c + ri as f32 * 0.5 } else { ri as f32 });
             let c = warp_cost(a, b, sc, ro, bx, by);
             if c < best {
                 (best, bs, br) = (c, sc, ro);
@@ -305,6 +362,28 @@ pub struct StyleProfile {
     pub colour: Colour,
     /// Frames a second the reference was looked at.
     pub sample_rate: f64,
+    /// Which way the picture is turned, degrees clockwise: 0 upright, 90 filmed with the top of
+    /// the world at the right, -90 at the left, 180 upside down (judged from where the sky is).
+    #[serde(default)]
+    pub orientation: f64,
+    /// Fast camera moves inside the shots (a quick pull out, a jump in), in time order.
+    #[serde(default)]
+    pub moves: Vec<Move>,
+}
+
+/// A fast camera move.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Move {
+    pub start: f64,
+    pub end: f64,
+    /// How much the picture grew over it (below 1: the camera pulled out).
+    pub zoom: f64,
+}
+
+impl Move {
+    pub fn seconds(&self) -> f64 {
+        (self.end - self.start).max(0.0)
+    }
 }
 
 impl StyleProfile {
@@ -351,6 +430,13 @@ impl StyleProfile {
             if !moves.is_empty() {
                 out.push(format!("shot {} ({:.1} s): {}", k + 1, s.seconds(), moves.join(", ")));
             }
+        }
+        if self.orientation != 0.0 {
+            out.push(format!("filmed turned {:.0}°", self.orientation));
+        }
+        for m in &self.moves {
+            let what = if m.zoom < 1.0 { format!("pulls out {:.0}%", (1.0 - m.zoom) * 100.0) } else { format!("pushes in {:.0}%", (m.zoom - 1.0) * 100.0) };
+            out.push(format!("fast move {:.2}–{:.2} s: {what}", m.start, m.end));
         }
         let c = &self.colour;
         let temp = if c.warmth < -0.08 {
@@ -515,7 +601,93 @@ pub fn profile_of(frames: &[FrameStats], motions: &[Motion], width: u32, height:
         shots.push(RefShot { start: 0.0, end: seconds, zoom: 1.0, ..Default::default() });
     }
     let plain: Vec<FrameStats> = frames.iter().zip(&flashes).filter(|(_, f)| !**f).map(|(x, _)| x.clone()).collect();
-    StyleProfile { width, height, seconds, shots, colour: Colour::of(&plain), sample_rate: rate }
+    let cut_pairs: Vec<bool> = (0..resid.len()).map(|i| resid[i] >= cut_level).collect();
+    let moves = moves_of(frames, motions, &cut_pairs);
+    // a phone switching lenses in the middle of a fast zoom jumps from one picture to the next:
+    // that is part of the move, not a cut, so the shots on either side are one
+    let shots = join_across_moves(shots, &moves);
+    StyleProfile { width, height, seconds, shots, colour: Colour::of(&plain), sample_rate: rate, orientation: orientation_of(frames), moves }
+}
+
+/// Merge moves a moment apart, and shots whose cut falls inside or at the edge of a move.
+fn join_across_moves(shots: Vec<RefShot>, moves: &[Move]) -> Vec<RefShot> {
+    let near = |t: f64| moves.iter().any(|m| t >= m.start - 0.2 && t <= m.end + 0.2);
+    let mut out: Vec<RefShot> = Vec::new();
+    for sh in shots {
+        match out.last_mut() {
+            Some(last) if sh.join == Join::Cut && near(sh.start) => {
+                last.end = sh.end;
+                last.zoom *= sh.zoom;
+                last.roll += sh.roll;
+                last.pan = (last.pan.0 + sh.pan.0, last.pan.1 + sh.pan.1);
+            }
+            _ => out.push(sh),
+        }
+    }
+    out
+}
+
+/// Which way is up, from the frames where one edge clearly looks like sky.
+fn orientation_of(frames: &[FrameStats]) -> f64 {
+    let mut votes = [0usize; 4];
+    for f in frames {
+        let mut order: Vec<usize> = (0..4).collect();
+        order.sort_by(|a, b| f.sky[*b].total_cmp(&f.sky[*a]));
+        let (best, second) = (f.sky[order[0]], f.sky[order[1]]);
+        if best > 0.55 && best - second > 0.12 {
+            votes[order[0]] += 1;
+        }
+    }
+    let total: usize = votes.iter().sum();
+    let (side, n) = votes.iter().enumerate().max_by_key(|(_, n)| **n).map_or((0, 0), |(i, n)| (i, *n));
+    // most frames with a clear sky agree, and they are not a handful
+    if total * 4 < frames.len() || n * 3 < total * 2 {
+        return 0.0;
+    }
+    [0.0, 90.0, 180.0, -90.0][side]
+}
+
+/// Stretches where the picture grows or shrinks fast: more than about 40% a second, adding up to
+/// a sixth or more.
+fn moves_of(frames: &[FrameStats], motions: &[Motion], cuts: &[bool]) -> Vec<Move> {
+    let mut out: Vec<Move> = Vec::new();
+    let mut run: Option<(usize, f64)> = None;
+    let n = motions.len().min(frames.len().saturating_sub(1));
+    for i in 0..=n {
+        let fast = i < n && !cuts.get(i).copied().unwrap_or(false) && {
+            let dt = (frames[i + 1].t - frames[i].t).max(1e-3);
+            motions[i].scale.max(1e-3).ln().abs() / dt > 0.35
+        };
+        match (fast, run) {
+            (true, None) => run = Some((i, motions[i].scale.max(1e-3).ln())),
+            (true, Some((a, z))) if (z >= 0.0) == (motions[i].scale >= 1.0) => run = Some((a, z + motions[i].scale.max(1e-3).ln())),
+            (true, Some((a, z))) => {
+                push_move(&mut out, frames, a, i, z);
+                run = Some((i, motions[i].scale.max(1e-3).ln()));
+            }
+            (false, Some((a, z))) => {
+                push_move(&mut out, frames, a, i, z);
+                run = None;
+            }
+            (false, None) => {}
+        }
+    }
+    out
+}
+
+fn push_move(out: &mut Vec<Move>, frames: &[FrameStats], from: usize, to: usize, log_zoom: f64) {
+    if log_zoom.abs() < 0.15 {
+        return;
+    }
+    let m = Move { start: frames[from].t, end: frames[to.min(frames.len() - 1)].t, zoom: log_zoom.exp() };
+    // one move in two goes (a short pause, a lens switch) is one move
+    match out.last_mut() {
+        Some(last) if m.start - last.end <= 0.3 && (last.zoom < 1.0) == (m.zoom < 1.0) => {
+            last.end = m.end;
+            last.zoom *= m.zoom;
+        }
+        _ => out.push(m),
+    }
 }
 
 /// A colour grade: Lumetri's basic correction.
@@ -553,6 +725,9 @@ pub struct MatchInput<'a> {
     pub tracks: &'a BTreeMap<String, Vec<(f64, (f64, f64))>>,
     /// The footage's own colour.
     pub colour: Colour,
+    /// Each clip measured as a reference is (its fast moves and which way is up), by clip index;
+    /// empty when not measured.
+    pub footage: &'a [StyleProfile],
 }
 
 /// What the user asked for.
@@ -626,6 +801,54 @@ pub fn roll_cover(deg: f64, fw: f64, fh: f64) -> f64 {
     let a = deg.to_radians();
     let long = (fw / fh).max(fh / fw);
     (a.cos().abs() + a.sin().abs() * long).max(1.0)
+}
+
+/// Fastest and slowest a ramp plays the footage, percent.
+const RAMP_FAST: f64 = 400.0;
+const RAMP_SLOW: f64 = 40.0;
+
+/// The parts of a piece that lines up the reference shot's fast move with the footage's: source
+/// start, end and seconds in the video for the stretch before, the move and the stretch after.
+/// `None` when either has no fast move, or the moves go opposite ways.
+fn ramp(profile: &StyleProfile, rs: &RefShot, footage: Option<&StyleProfile>, run: &Run, len: f64) -> Option<Vec<(f64, f64, f64)>> {
+    let m = profile.moves.iter().find(|m| m.start >= rs.start - 1e-6 && m.end <= rs.end + 1e-6)?;
+    let fm = footage?
+        .moves
+        .iter()
+        .filter(|f| f.start >= run.start - 1e-6 && f.end <= run.end + 1e-6 && (f.zoom < 1.0) == (m.zoom < 1.0))
+        .max_by(|a, b| a.zoom.ln().abs().total_cmp(&b.zoom.ln().abs()))?;
+    let k = len / rs.seconds().max(1e-6);
+    let (d1, d2, d3) = ((m.start - rs.start) * k, m.seconds() * k, (rs.end - m.end) * k);
+    if d2 <= 0.0 {
+        return None;
+    }
+    // the move: all of the footage's move, as fast as the reference's (within limits)
+    let mid = (fm.start + fm.end) / 2.0;
+    let move_src = (fm.seconds()).clamp(d2 * RAMP_SLOW / 100.0, d2 * RAMP_FAST / 100.0);
+    let (b0, b1) = ((mid - move_src / 2.0).max(run.start), (mid + move_src / 2.0).min(run.end));
+    let mut parts = Vec::new();
+    // before: the footage just before its move, at normal speed when there is enough, else slower
+    if d1 > 0.05 {
+        let avail = b0 - run.start;
+        let src = avail.min(d1).max(d1 * RAMP_SLOW / 100.0).min(avail);
+        if src > 0.05 {
+            parts.push((b0 - src, b0, d1));
+        } else {
+            return None;
+        }
+    }
+    parts.push((b0, b1, d2));
+    // after: the footage just after its move, the same way
+    if d3 > 0.05 {
+        let avail = run.end - b1;
+        let src = avail.min(d3).max(d3 * RAMP_SLOW / 100.0).min(avail);
+        if src > 0.05 {
+            parts.push((b1, b1 + src, d3));
+        } else {
+            return None;
+        }
+    }
+    Some(parts)
 }
 
 /// Plan the footage in the reference's style. `None` when there is no usable footage.
@@ -705,6 +928,7 @@ pub fn plan_match(profile: &StyleProfile, input: &MatchInput, req: &MatchRequest
         };
         let end = (start + len * speed / 100.0).min(run.end);
         let extra = roll_cover(rs.roll.abs().min(30.0), f64::from(fw), f64::from(fh));
+        let extra = if rs.roll.abs() > 1.0 { extra } else { 1.0 };
         let (z0, z1) = if rs.zoom >= 1.0 { (1.0, rs.zoom.min(2.0)) } else { ((1.0 / rs.zoom.max(0.5)).min(2.0), 1.0) };
         let held = steady_focus(input, &run.id, start, end);
         let (a, b) = (held, held);
@@ -712,15 +936,49 @@ pub fn plan_match(profile: &StyleProfile, input: &MatchInput, req: &MatchRequest
         let (pxm, pym) = (rs.pan.0.clamp(-0.3, 0.3) / 2.0, rs.pan.1.clamp(-0.3, 0.3) / 2.0);
         let from = Framing { x: (a.0 + pxm).clamp(0.0, 1.0), y: (a.1 + pym).clamp(0.0, 1.0), zoom: (z0 * extra).clamp(1.0, 3.0) };
         let to = Framing { x: (b.0 - pxm).clamp(0.0, 1.0), y: (b.1 - pym).clamp(0.0, 1.0), zoom: (z1 * extra).clamp(1.0, 3.0) };
-        let roll = if rs.roll.abs() > 1.0 { (0.0, rs.roll.clamp(-30.0, 30.0)) } else { (0.0, 0.0) };
+        // a reference filmed turned (sideways, upside down) turns the footage the same way
+        let turn = profile.orientation - input.footage.get(run.clip).map_or(0.0, |f| f.orientation);
+        let turn = if turn > 180.0 {
+            turn - 360.0
+        } else if turn <= -180.0 {
+            turn + 360.0
+        } else {
+            turn
+        };
+        let roll = if rs.roll.abs() > 1.0 { (turn, turn + rs.roll.clamp(-30.0, 30.0)) } else { (turn, turn) };
+        let sound = req.keep_sound && input.ctx.clips.get(run.clip).is_some_and(|c| c.has_audio);
+        let transition = if pi == 0 { None } else { rs.join.effect().map(str::to_string) };
+        // a fast move in the reference shot lines up with the footage's own fast move: the stretch
+        // before it, the move, and the stretch after it each take the reference's timing, at the
+        // speed that needs (a speed ramp)
+        if let Some(parts) = ramp(profile, rs, input.footage.get(run.clip), run, *len) {
+            for (k, (a, b, secs)) in parts.into_iter().enumerate() {
+                let speed = ((b - a) / secs * 100.0).round();
+                let held = steady_focus(input, &run.id, a, b);
+                let f = Framing { x: held.0, y: held.1, zoom: 1.0 };
+                pieces.push(Piece {
+                    source: Source::Video { clip: run.clip, start: a, end: b },
+                    seconds: secs,
+                    speed,
+                    from: f,
+                    to: f,
+                    transition: if k == 0 { transition.clone() } else { None },
+                    // sound sped up four times is noise: only the parts near normal speed keep it
+                    sound: sound && (50.0..=150.0).contains(&speed),
+                    role: format!("reference shot {}{}", si + 1, ["", " (fast move)", " (after the move)"][k.min(2)]),
+                    roll: (turn, turn),
+                });
+            }
+            continue;
+        }
         pieces.push(Piece {
             source: Source::Video { clip: run.clip, start, end },
             seconds: *len,
             speed: speed.round(),
             from,
             to,
-            transition: if pi == 0 { None } else { rs.join.effect().map(str::to_string) },
-            sound: req.keep_sound && input.ctx.clips.get(run.clip).is_some_and(|c| c.has_audio),
+            transition,
+            sound,
             role: format!("reference shot {}", si + 1),
             roll,
         });

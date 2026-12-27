@@ -275,3 +275,15 @@ fn a_second_photo_story_opens_on_another_photo() {
     let plans = plan_reels(&request(2, &["photo_story"]), &input);
     assert_ne!(plans[0].pieces[0].source, plans[1].pieces[0].source);
 }
+
+#[test]
+fn a_wide_picture_turned_a_quarter_fills_a_tall_frame_without_a_crop() {
+    let f = Framing { x: 0.5, y: 0.5, zoom: 1.0 };
+    let (flat, _) = motion_for(f, 1920.0, 1080.0, 1080.0, 1920.0);
+    let (turned, (px, py)) = motion_for_rolled(f, 90.0, 1920.0, 1080.0, 1080.0, 1920.0);
+    assert!(turned < flat * 0.6, "turned {turned} vs flat {flat}");
+    assert!((px - 540.0).abs() < 1.0 && (py - 960.0).abs() < 1.0);
+    // the framing point turns with the picture: a subject at the top of the source ends up at the right
+    let (_, (right, _)) = motion_for_rolled(Framing { x: 0.5, y: 0.1, zoom: 1.4 }, 90.0, 1920.0, 1080.0, 1080.0, 1920.0);
+    assert!(right < 540.0, "the crop moves toward the subject, so the picture shifts left: {right}");
+}
